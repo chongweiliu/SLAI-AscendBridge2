@@ -13,6 +13,17 @@ PyTorch/CUDA 生态的函数名（如 `torch._grouped_mm`、`F.scaled_dot_produc
 **几乎都有对应物**，只是名字不同、藏在不同的层（torch_npu 插件 / CANN aclnn / 独立算子库）。
 "NPU 没有这个内核"绝大多数时候只是"没找到入口"。
 
+## 优先级顺序（先 Ascend，后 fallback）
+
+1. **本机 torch_npu 原生算子**：`torch.ops.npu.*` / `torch_npu` 已注册接口 / CANN aclnn 头文件。
+2. **昇腾 AscendC 包或 gitcode 已有接口**：`fla_npu`（flash-linear-attention-npu-a2/a3/a5）、
+   `gitcode.com/cann/ops-transformer`、`torchtitan-npu`、MindSpeed、vLLM-Ascend。
+3. **参考桥接/自写 autograd**：官方 example、torchtitan 桥接、gitcode tests。
+4. **最后才 fallback** 到 torch 参考实现；fallback 必须在报告中记录排查范围、原因与实测数据。
+
+transformers 5.x 的库级 kernel（`fla` / `causal_conv1d` / `mamba-ssm`）同样适用；专项流程见
+`references/ascend-kernel-integration.md`。
+
 ## 第一步：盘点本机 CANN 与 torch_npu 的注册接口
 
 ```bash
@@ -72,11 +83,38 @@ cann-recipes-*/README、算子文档的引用链接顺藤摸瓜；直接 `git cl
   （batched_mm 物化 60GB 权重、grouped_mm 找 CUDA 内核）——正确做法是 monkey-patch 专家模块的
   forward（见 moe-optimization.md），或按本文件方法桥接 aten 算子。
 
+## 库级 kernel 专项：transformers 5.x hub kernels
+
+transformers 5.x 用 `use_kernel_func_from_hub_with_fallback` 按**包名**（`fla` / `causal_conv1d` /
+`mamba-ssm`）查找 kernel；日志出现 `falling back to its reference PyTorch implementation` 时，
+按以下顺序处理（不要直接接受 fallback）：
+
+1. **torch_npu 盘点**：`torch.ops.npu` 中是否有 `npu_chunk_gated_delta_rule`、
+   `npu_recurrent_gated_delta_rule`、`npu_fused_causal_conv1d`、`npu_masked_causal_conv1d` 等。
+2. **AscendC 包**：`pip install --no-deps -i https://test.pypi.org/simple/
+   flash-linear-attention-npu-a2==26.9.0`（模块 `fla_npu`）。**不要用** PyPI
+   `fla-core[npu]`：它 pin torch 2.10 / torch_npu 2.10 / triton-ascend 3.6.0，
+   而 triton-ascend 无 Python 3.12 轮子，会降级已验证的 torch 2.11。
+3. **包名 shim**：transformers 找的是 `fla` / `causal_conv1d` 包名，不是 `fla_npu`；
+   在 `ascend_shims/` 下提供同名模块并加入 `PYTHONPATH`，用
+   `scripts/check_ascend_kernels.py` 确认解析到外部实现（退出码 0）。
+4. **数值门**：前向 cosine ≥0.999、反向梯度 cosine≈1.0、causal conv ≥0.999、
+   首步训练 loss 差 <1e-3；再跑全量对比步时/显存/验证 ROUGE-L。
+5. **只有 1–3 都不可用才 fallback**，并在 SUMMARY 写明排查范围与原因。
+
+实战：Qwen3.5-0.8B 接入 `fla_npu` 后训练 **1.44×**、显存 **-24%**，前向 cosine 0.99998、
+反向梯度≈1.0；30 步验证质量略低于 fallback（见 `references/ascend-kernel-integration.md`）。
+
 ## 排查结论的输出格式（防自我误导）
 
 > ❌ 错误示范："NPU 不支持 grouped GEMM"
 > ✅ 正确示范："CANN 9.0.0 有 aclnn_grouped_matmul(26 变体)但无反向注册（libtorch_npu.so 二进制
 > 确认）；torchtitan-npu 提供 aten::_grouped_mm 桥接使反向可用（本机实测 dx 逐位一致）；
 > 短序列场景下分发开销使其不敌稠密补丁（17.4 vs 13.5s/步）"
+>
+> ✅ fallback 示范："已排查 torch_npu 2.11 内置算子、gitcode ops-transformer、fla_npu
+> 26.9.0；当前 CANN/torch 组合下 fla_npu 的 <算子> 不满足 <shape/dtype> 约束，
+> fallback 到 torch 参考实现，训练 30 步 loss 与 AscendC 首步差 <1e-3；后续升级 CANN
+> 或补 shim 后再切回。"
 
 **结论必须包含**：查了哪些接口面（头文件/二进制/Python 注册）、哪些仓库、实测数据、适用边界。

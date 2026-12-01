@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""检查 transformers 的库级 kernel 是否解析到 Ascend/外部实现（而非 torch fallback）。
+
+背景：transformers 5.x 用 `use_kernel_func_from_hub_with_fallback` 按包名
+（fla / causal_conv1d / mamba-ssm ...）查找 kernel；包不存在时静默 fallback。
+本脚本在训练前做 kernel readiness gate，避免"以为在跑 Ascend 算子，实际是 torch 慢路径"。
+
+用法:
+  source /path/to/cann/set_env.sh
+  python scripts/check_ascend_kernels.py \
+    --module transformers.models.qwen3_5.modeling_qwen3_5 \
+    --funcs causal_conv1d_fn,torch_chunk_gated_delta_rule,torch_recurrent_gated_delta_rule
+
+  # 只盘点本机 torch_npu 候选算子
+  python scripts/check_ascend_kernels.py --list-npu-ops
+
+退出码: 0=全部非 fallback; 1=存在 fallback 或导入失败
+"""
+import argparse
+import importlib
+import os
+import sys
+
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+
+
+def impl_candidates(fn):
+    """返回装饰器 closure 中所有可调用实现 (module, name)。"""
+    out = []
+    for cell in (getattr(fn, "__closure__", None) or ()):
+        try:
+            value = cell.cell_contents
+        except Exception:
+            continue
+        if callable(value):
+            out.append((getattr(value, "__module__", None), getattr(value, "__name__", None)))
+    return [x for x in out if x[0]]
+
+
+def pick_impl(cands):
+    """优先返回非 transformers 的 torch_* fallback 实现。"""
+    for mod, name in cands:
+        if not (mod.startswith("transformers.") and name and name.startswith("torch_")):
+            return mod, name
+    return cands[0] if cands else None
+
+
+def list_npu_ops():
+    import torch
+    import torch_npu  # noqa: F401
+
+    keys = ("causal", "conv1d", "delta", "gated", "chunk", "mamba", "attention")
+    n = 0
+    for name in sorted(dir(torch.ops.npu)):
+        if any(k in name.lower() for k in keys):
+            n += 1
+            try:
+                print(f"{name}: {getattr(torch.ops.npu, name)._schemas}")
+            except Exception:
+                print(name)
+    print(f"[summary] {n} candidate npu ops")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--module", help="transformers modeling 模块，如 transformers.models.qwen3_5.modeling_qwen3_5")
+    ap.add_argument("--funcs", default="", help="逗号分隔的装饰函数名")
+    ap.add_argument("--list-npu-ops", action="store_true", help="只盘点 torch.ops.npu 候选")
+    args = ap.parse_args()
+
+    if args.list_npu_ops:
+        return list_npu_ops()
+    if not args.module or not args.funcs:
+        ap.error("--module and --funcs are required unless --list-npu-ops")
+
+    try:
+        module = importlib.import_module(args.module)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[FAIL] import {args.module}: {exc}")
+        return 1
+
+    bad = 0
+    for name in [x.strip() for x in args.funcs.split(",") if x.strip()]:
+        fn = getattr(module, name, None)
+        if fn is None:
+            print(f"[FAIL] {name}: not found in {args.module}")
+            bad += 1
+            continue
+        impl = pick_impl(impl_candidates(fn))
+        if impl is None:
+            print(f"[WARN] {name}: no closure impl (not decorated?)")
+            bad += 1
+            continue
+        mod, iname = impl
+        # 装饰器的 fallback 就是 transformers 模块内的 torch 参考实现；
+        # 外部 kernel 实现会解析到 fla / causal_conv1d / mamba_ssm 等包。
+        is_fallback = mod.startswith("transformers.")
+        print(f"[{'FALLBACK' if is_fallback else 'OK'}] {name} -> {mod}.{iname}")
+        if is_fallback:
+            bad += 1
+    print(f"[summary] fallback={bad}")
+    return 0 if bad == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
