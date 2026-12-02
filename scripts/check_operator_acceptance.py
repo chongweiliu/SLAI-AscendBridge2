@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.check_operator_gap import METHODS, OPERATOR_NAME, finite_number, load_gap, nonempty_local_file, nonempty_text, read_object, resolve_adaptation
+except ModuleNotFoundError:
+    from check_operator_gap import METHODS, OPERATOR_NAME, finite_number, load_gap, nonempty_local_file, nonempty_text, read_object, resolve_adaptation
+
 MIN_REAL_WEIGHT_SAMPLES = 50
+COMMUNITY_METHODS = {"gitcode_community", "ascend_community"}
 REQUIRED_SOURCES = {
     "https://gitcode.com/Ascend",
     "https://gitcode.com/cann",
@@ -47,8 +52,14 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
     operator_root = (base_dir / "operators" / operator_name).resolve()
     if data.get("contract_version") != 1:
         errors.append("contract_version must be 1")
-    if not operator_name:
-        errors.append("operator is required")
+    if not OPERATOR_NAME.fullmatch(operator_name):
+        return ["operator must be a single directory name"]
+
+    method = data.get("method", "cannbot")
+    if not isinstance(method, str) or method not in METHODS:
+        return ["unsupported operator resolution method"]
+    if method != "cannbot":
+        return errors
 
     search = data.get("search") if isinstance(data.get("search"), dict) else {}
     if search.get("torch_npu_native_interface_found") is not False:
@@ -65,7 +76,7 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
     if not isinstance(report_path, str) or not report_path:
         errors.append("search.community_report is required")
     else:
-        report_file = (base_dir / report_path).resolve() if not Path(report_path).is_absolute() else Path(report_path)
+        report_file = (base_dir / report_path).resolve()
         try:
             report_file.relative_to(operator_root)
         except ValueError:
@@ -74,8 +85,8 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
             errors.append(f"community search report not found: {report_path}")
         else:
             try:
-                report = json.loads(report_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                report = read_object(report_file)
+            except (OSError, ValueError) as exc:
                 errors.append(f"invalid community search report: {exc}")
             else:
                 if report.get("contract_version") != 1 or report.get("search_mode") != "gitcode_namespace_code_search":
@@ -124,7 +135,7 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
         if not isinstance(value, str) or not value:
             errors.append(f"reference.{field} is required")
             continue
-        reference_path = (base_dir / value).resolve() if not Path(value).is_absolute() else Path(value)
+        reference_path = (base_dir / value).resolve()
         try:
             reference_path.relative_to(operator_root)
         except ValueError:
@@ -138,7 +149,7 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
             errors.append(f"build.{field} is required")
     shared_library = build.get("shared_library")
     if isinstance(shared_library, str) and shared_library:
-        library_path = (base_dir / shared_library).resolve() if not Path(shared_library).is_absolute() else Path(shared_library)
+        library_path = (base_dir / shared_library).resolve()
         try:
             library_path.relative_to(operator_root)
         except ValueError:
@@ -187,30 +198,161 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
     return errors
 
 
+def _load_runtime_artifact(base: Path, path: object, label: str, errors: list[str]) -> dict:
+    if not nonempty_local_file(base, path):
+        errors.append(f"{label} must reference a nonempty local file")
+        return {}
+    try:
+        return read_object(base / path)
+    except (OSError, ValueError) as exc:
+        errors.append(f"invalid {label}: {exc}")
+        return {}
+
+
+def validate_gap_resolution(data: dict, gap: dict, base: Path) -> list[str]:
+    """Validate new operator work against the originating gap and runtime evidence."""
+    errors = []
+    for field in ("operator", "model_id", "stage"):
+        if data.get(field) != gap[field]:
+            errors.append(f"{field} must match operator_gap.json")
+    method = data.get("method")
+    if not isinstance(method, str) or method not in METHODS:
+        return [*errors, "method must identify the actual repair"]
+    resolution = data.get("resolution")
+    if not isinstance(resolution, dict):
+        resolution = {}
+    if not nonempty_text(resolution.get("implementation")):
+        errors.append("resolution.implementation must identify the replacement API or source")
+    if method in COMMUNITY_METHODS and not nonempty_text(resolution.get("revision")):
+        errors.append("community implementations must record the source revision")
+    if method == "cannbot":
+        build = data.get("build")
+        if not isinstance(build, dict) or not nonempty_local_file(base, build.get("shared_library")):
+            errors.append("CANNBot requires a nonempty adaptation-local library")
+        if not isinstance(build, dict) or not nonempty_text(build.get("cannbot_commit")) or not nonempty_text(build.get("command")):
+            errors.append("CANNBot requires the upstream commit and build command")
+        search = data.get("search")
+        report = _load_runtime_artifact(base, search.get("community_report") if isinstance(search, dict) else None, "community report", errors)
+        if report.get("operator") != gap["operator"]:
+            errors.append("community report must match the operator")
+        if report.get("repository_index_coverage_verified") is not True:
+            errors.append("custom generation requires verified repository index coverage")
+
+    validation = data.get("validation")
+    if not isinstance(validation, dict):
+        validation = {}
+    measurement = _load_runtime_artifact(base, validation.get("artifact"), "validation.artifact", errors)
+    metrics = measurement.get("metrics")
+    thresholds = validation.get("thresholds")
+    if not isinstance(metrics, dict) or not metrics or not isinstance(thresholds, dict) or not thresholds:
+        errors.append("validation requires measured metrics and explicit thresholds")
+    else:
+        for name, bounds in thresholds.items():
+            actual = metrics.get(name)
+            if not finite_number(actual) or not isinstance(bounds, dict) or not bounds or set(bounds) - {"min", "max"}:
+                errors.append(f"invalid accuracy measurement or bounds for {name}")
+                continue
+            if "min" in bounds and (not finite_number(bounds["min"]) or actual < bounds["min"]):
+                errors.append(f"accuracy metric {name} is below its minimum")
+            if "max" in bounds and (not finite_number(bounds["max"]) or actual > bounds["max"]):
+                errors.append(f"accuracy metric {name} exceeds its maximum")
+
+    integration = data.get("integration")
+    if not isinstance(integration, dict):
+        integration = {}
+    runtime = _load_runtime_artifact(base, integration.get("artifact"), "integration.artifact", errors)
+    for label, artifact in (("validation", measurement), ("integration", runtime)):
+        if any(artifact.get(field) != gap[field] for field in ("model_id", "operator")):
+            errors.append(f"{label} artifact must match the model and operator")
+        if not nonempty_text(artifact.get("command")) or not nonempty_local_file(base, artifact.get("log")):
+            errors.append(f"{label} artifact must record its command and a nonempty local log")
+    if runtime.get("backend") != "npu" or runtime.get("implementation") != resolution.get("implementation"):
+        errors.append("integration artifact must identify the selected implementation on NPU")
+    invocations, fallbacks = runtime.get("invocation_count"), runtime.get("fallback_count")
+    if type(invocations) is not int or invocations < 1 or type(fallbacks) is not int or fallbacks != 0:
+        errors.append("integration must record actual invocations with zero fallback")
+
+    if gap["stage"] == "optimization":
+        baseline_path = integration.get("baseline_artifact")
+        if baseline_path != gap["baseline"]["artifact"]:
+            errors.append("integration must use the independent baseline recorded in the gap")
+        baseline = _load_runtime_artifact(base, baseline_path, "integration.baseline_artifact", errors)
+        if any(baseline.get(field) != gap[field] for field in ("model_id", "operator")):
+            errors.append("baseline artifact must match the model and operator")
+        if not nonempty_text(baseline.get("comparison_id")) or baseline.get("comparison_id") != runtime.get("comparison_id"):
+            errors.append("baseline and perf must have the same workload comparison_id")
+        baseline_time, perf_time = baseline.get("wall_clock_s"), runtime.get("wall_clock_s")
+        if baseline_time != gap["baseline"]["wall_clock_s"]:
+            errors.append("baseline wall clock must match the recorded gap evidence")
+        if not finite_number(baseline_time) or not finite_number(perf_time) or not 0 < perf_time < baseline_time:
+            errors.append("performance repair requires an independent baseline and measured wall-clock improvement")
+        if baseline.get("replacement_enabled") is not False or runtime.get("replacement_enabled") is not True:
+            errors.append("performance repair must compare replacement disabled and enabled")
+        for artifact in (baseline, runtime):
+            samples = artifact.get("sample_count")
+            if type(samples) is not int or samples < MIN_REAL_WEIGHT_SAMPLES or artifact.get("pretrained_weights") is not True:
+                errors.append("baseline and perf require at least 50 real-weight samples")
+                break
+        if baseline.get("sample_count") != runtime.get("sample_count"):
+            errors.append("baseline and perf sample counts must match")
+    return errors
+
+
+def check_operators(adaptation: Path, *, stage: str | None = None, model_id: str | None = None, operator: str | None = None) -> list[tuple[Path, list[str]]]:
+    adaptation = adaptation.resolve()
+    operators = adaptation / "operators"
+    results = []
+    for directory in sorted(operators.iterdir()) if operators.is_dir() else []:
+        if not directory.is_dir() or (operator is not None and directory.name != operator):
+            continue
+        manifest = directory / "acceptance.json"
+        gap_path = directory / "operator_gap.json"
+        gap = {}
+        if gap_path.exists() or gap_path.is_symlink():
+            gap, gap_errors = load_gap(adaptation, directory.name)
+            if gap_errors:
+                results.append((gap_path, gap_errors))
+                continue
+            if model_id is not None and model_id != gap["model_id"]:
+                results.append((gap_path, ["gap report belongs to a different model"]))
+                continue
+            if stage in {"adaptation", "benchmark"} and gap["stage"] != "adaptation":
+                continue
+        elif stage == "adaptation" or not (manifest.is_file() or (directory / "op_kernel").is_dir() or (directory / "op_extension").is_dir()):
+            # Searching for a candidate alone does not create a custom operator.
+            continue
+
+        try:
+            if not manifest.resolve().is_relative_to(adaptation) or manifest.is_symlink():
+                raise ValueError("acceptance manifest must be inside its operator directory")
+            data = read_object(manifest)
+            errors = validate_acceptance(data, adaptation)
+            if data.get("operator") != directory.name:
+                errors.append("manifest operator must match its directory name")
+            if gap:
+                errors.extend(validate_gap_resolution(data, gap, adaptation))
+            elif "method" in data:
+                errors.append("new operator manifests require operator_gap.json")
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors = [str(exc)]
+        results.append((manifest, errors))
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapt", required=True, type=Path, help="Adaptation directory or name under adaptations/")
+    parser.add_argument("--stage", choices=("adaptation", "benchmark", "optimization"))
+    parser.add_argument("--model-id")
+    parser.add_argument("--operator")
     args = parser.parse_args()
-    adaptation = args.adapt
-    if not adaptation.is_absolute() and not adaptation.exists():
-        project_root = Path(__file__).resolve().parent.parent
-        candidate = project_root / "adaptations" / adaptation
-        if candidate.exists():
-            adaptation = candidate
-    adaptation = adaptation.resolve()
-    manifests = sorted((adaptation / "operators").glob("*/acceptance.json"))
-    if not manifests:
-        print(f"[operator-acceptance] no acceptance manifests found under {adaptation / 'operators'}")
+    adaptation = resolve_adaptation(args.adapt)
+    results = check_operators(adaptation, stage=args.stage, model_id=args.model_id, operator=args.operator)
+    if not results and (args.stage is None or args.operator is not None):
+        print(f"[operator-acceptance] no operator acceptance evidence found under {adaptation / 'operators'}")
         return 1
-
     failures = 0
-    for manifest in manifests:
-        try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors = [f"invalid JSON: {exc}"]
-        else:
-            errors = validate_acceptance(data, adaptation)
+    for manifest, errors in results:
         if errors:
             failures += 1
             print(f"[operator-acceptance] FAIL {manifest}")
@@ -218,7 +360,7 @@ def main() -> int:
                 print(f"  - {error}")
         else:
             print(f"[operator-acceptance] PASS {manifest}")
-    return 1 if failures else 0
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

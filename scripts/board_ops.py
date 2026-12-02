@@ -1002,6 +1002,7 @@ def update_adaptation_status(model_id, adaptation_status, adaptation_notes="", a
             print(f"Intercepted: cannot set adaptation_status=completed: {path_err}")
             print(f"INTERCEPTED: model_id={model_id} owner={owner_to_idle or ''} notes={path_err}")
             sys.exit(1)
+        _require_operator_acceptance(conn, model_id, path_val, "adaptation")
         demo_py = os.path.join(_PROJECT_ROOT, path_val, "demo.py")
         if not os.path.isfile(demo_py):
             conn.close()
@@ -2641,19 +2642,7 @@ def _validate_benchmark_completion(model_id: str):
         print(f"Intercepted: cannot set benchmark_status=completed until check passes for {adapt_name}")
         print(f"INTERCEPTED: model_id={model_id} benchmark_owner={benchmark_owner} notes={error_notes[:200]}")
         sys.exit(1)
-    operators_dir = Path(_PROJECT_ROOT) / path_val / "operators"
-    if operators_dir.is_dir() and any(path.is_dir() for path in operators_dir.iterdir()):
-        operator_ok, operator_err = _run_check_script(
-            Path(_PROJECT_ROOT) / "scripts" / "check_operator_acceptance.py",
-            adapt_name,
-            "check_operator_acceptance.py",
-        )
-        if not operator_ok:
-            conn.close()
-            error_notes = f"自定义算子结构化验收未通过。{operator_err}"
-            print(f"Intercepted: cannot set benchmark_status=completed until custom operators pass for {adapt_name}")
-            print(f"INTERCEPTED: model_id={model_id} benchmark_owner={benchmark_owner} notes={error_notes[:200]}")
-            sys.exit(1)
+    _require_operator_acceptance(conn, model_id, path_val, "benchmark")
     metric_ok, metric_err = _validate_benchmark_metric_artifacts(path_val)
     if not metric_ok:
         conn.close()
@@ -2661,6 +2650,22 @@ def _validate_benchmark_completion(model_id: str):
         print(f"INTERCEPTED: model_id={model_id} benchmark_owner={benchmark_owner} notes={metric_err}")
         sys.exit(1)
     conn.close()
+
+
+def _require_operator_acceptance(conn: sqlite3.Connection, model_id: str, adaptation_path: str, stage: str) -> None:
+    adaptation = Path(_PROJECT_ROOT).resolve() / adaptation_path
+    if not (adaptation / "operators").is_dir():
+        return
+    checker = Path(_PROJECT_ROOT) / "scripts" / "check_operator_acceptance.py"
+    if checker.is_file():
+        passed, error = _run_check_script(checker, str(adaptation), checker.name, ["--stage", stage, "--model-id", model_id])
+    else:
+        passed, error = False, f"missing operator acceptance checker: {checker}"
+    if not passed:
+        conn.close()
+        print(f"Intercepted: cannot set {stage}_status=completed until operator acceptance passes for {model_id}")
+        print(f"INTERCEPTED: model_id={model_id} notes={error[:300]}")
+        sys.exit(1)
 
 
 def _validate_optimization_completion(model_id: str, notes: str):
@@ -2700,6 +2705,7 @@ def _validate_optimization_completion(model_id: str, notes: str):
         print(f"Intercepted: cannot set optimization_status=completed: {path_err}")
         print(f"INTERCEPTED: model_id={model_id} optimization_owner={optimization_owner} notes={path_err}")
         sys.exit(1)
+    _require_operator_acceptance(conn, model_id, path_val, "optimization")
     acc_run_perf = os.path.join(_PROJECT_ROOT, path_val, "accuracy_run_perf.py")
     if not os.path.isfile(acc_run_perf):
         conn.close()

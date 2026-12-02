@@ -427,7 +427,7 @@ from ltx_core.model.transformer import X0Model
 1. 立即运行 `uv run python benchmark/scripts/check_accuracy_run.py --adapt {sanitized_name}`
 2. 若 `accuracy_run.py` 不合规，必须先修复 `accuracy_run.py`
 3. 修复后重新运行 `check_accuracy_run.py`，直到通过；**在它通过前，禁止继续生成或保留新的 `_perf` 结论**
-4. 在开始生成 optimization 产物前，**先清理当前 adaptation 下旧的冲突产物**：旧的 `benchmark_metrics_*_perf.json`、`outputs_*_perf.pt`、`trace_*_perf.json`、旧 `optimization_notes.json`、旧 profiling 目录，以及与本次 benchmark 证据链冲突的旧 baseline/perf 工件
+4. 在开始生成 optimization 产物前，**清理当前 adaptation 下旧的冲突产物**，包括旧的 `benchmark_metrics_*_perf.json`、`outputs_*_perf.pt`、`trace_*_perf.json`、旧 `optimization_notes.json` 以及本次口径不兼容的 baseline/perf 工件。保留可用于本轮的 L1 基线采样和有效的算子缺口证据。
 5. 同时清理当前 adaptation 及其克隆源码 / `model_files/` 下遗留的 `__pycache__/`、`.pyc`、`.pyo` 等旧编译产物，避免导入旧代码
 6. 只有 baseline 脚本合规且旧产物已清理后，才允许继续创建/修改 `model_files/`、`accuracy_run_perf.py` 和 `_perf` 产物
 
@@ -516,6 +516,27 @@ status=优化任务预检通过
 - `F.silu` + 门控乘法 → `npu_swiglu`
 - `apply_rotary_pos_emb` / `_rotate_half` → `npu_rotary_mul`
 - `_attn` / 手写 attention → `npu_fusion_attention`
+
+#### 3.2.1 发现并上报性能缺口
+
+在打 patch 前检查正式 pretrained baseline，复用同一模型、NPU 环境、输入路径的 L1 样本。若没有可比的 L1 证据，用 baseline 入口对少量代表性输入采一次短 L1，先做预热；根据任务覆盖有代表性的长度、shape 或推理阶段。把诊断输出与正式 baseline / perf 工件分开保存，关闭 profiler 后再做正式计时。
+
+先用 `benchmark_tool.py profiling` 找热点，再用 trace 或 SQLite 追到实际模型调用点。分析默认命名的 `trace_view.json` 时，从运行记录获取设备并传给 `benchmark_tool.py trace <trace_view.json> --device <npu-device>`。明确回退日志，或同一调用里的 NPU→CPU 传输和实际 CPU 计算证据，才能确认 `cpu_fallback`。单独的 `cpu_op`、D2H 传输、无相关 NPU 事件都只作为待复核线索。确认原生 NPU 热点对整轮耗时的影响后，才上报 `performance`。检查算子的实际输入和语义，避免把数据加载、刻意放在 CPU 的前后处理、或其他调用的传输归入缺口。
+
+对确认缺口保留最小复现与证据，并按 `docs/operator-acceptance-contract.md` 写 `operators/<operator>/operator_gap.json`。使用 `stage=optimization` 和 `kind=cpu_fallback` 或 `performance`，记录模型调用点、可重复执行的命令、NPU、实际输入与版本。日志、trace、复现脚本和 `baseline.artifact` 使用 adaptation 相对路径。基线工件保留未改路径的真实 pretrained 结果与整轮 `baseline.wall_clock_s`。
+
+从项目根运行 `uv run python scripts/check_operator_gap.py --adapt <adaptation_path> --operator <operator>`，通过后发给 team-lead。
+
+```text
+result=performance_operator_gap
+model_id={model_id}
+adaptation_path={adaptation_path}
+operator={operator}
+gap_artifact=operators/{operator}/operator_gap.json
+caller={MY_NAME}
+```
+
+收到 `action=verify_operator_patch` 后，仅在 perf 路径集成或启用新方案。保留原 baseline 的实现，使用同权重、同输入、同卡和同计时口径复跑两路。记录当前跑次的新算子调用证据、精度指标和阈值、整轮耗时。出现回退、精度未通过或无收益时回报 `operator_patch_failed`，附日志和工件。按契约完成 `acceptance.json`，执行 `uv run python scripts/check_operator_acceptance.py --adapt <adaptation_path> --stage optimization --model-id <model_id> --operator <operator>`。通过后回报 `operator_gap_fixed`（带原算子定位字段及验收工件），再走正常 optimization 完成流程。
 
 ### 3.3 逐项实施优化
 
@@ -866,15 +887,9 @@ python optimization/scripts/check_optimization_notes.py --adapt adaptations/{san
 
 ---
 
-## 附录：Profiling 深度分析（可选）
+## 附录：Profiling 深度分析
 
-> **⚠️ 仅在有明确深度优化需求时才集成此功能。** 常规优化（RMSNorm/SwiGLU/RotaryEmb/Attention 替换）不需要 profiling。仅在以下场景考虑使用：
->
-> - 优化后性能提升不明显，需要定位具体瓶颈算子
-> - 需要验证某个算子替换是否真正减少了 NPU 耗时
-> - 需要量化评估优化前后的算子级耗时变化
->
-> **触发条件**：team-lead 消息中明确包含 `profiling=true` 或 `profile_level=L1` 时才启用。
+§3.2.1 的短 L1 基线采样用于发现缺口。需要进一步定位热点、解释整轮性能变化或量化算子替换效果时，才追加深度分析和 perf profiling。
 
 ### A.1 Profiling 工作原理
 

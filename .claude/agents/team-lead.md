@@ -318,11 +318,13 @@ Task(
 
 **注意**：CANNBot-Adapter 不通过 `assign_*_task` 接管任务；原 adaptation/optimization owner 保持不变，由 team-lead 通过 `SendMessage` 派发 `action=fix_operator_gap` 或 `action=fix_perf_operator_gap`。
 
-**算子缺口协调流程**：
-1. adapter 遇到无法跑通的 CUDA-only 算子，或 npu-optimizer 发现 CPU 回退/极慢热点，向 team-lead 报告结构化缺口信息。
-2. team-lead 按需启动 cannbot-adapter，并发送 `model_id`、`adaptation_path`、`gap_description`、`caller` 和写入边界。
-3. cannbot-adapter 依次尝试 torch_npu/纯 Torch、社区现成算子，最后才同步 CANNBot 并执行四角色生成流程。
-4. cannbot-adapter 回报 `result=operator_gap_fixed`；team-lead 通知原 caller 继续适配或重新测速。
+**算子缺口协调流程**
+
+1. adapter 在真实 NPU 执行中确认硬缺口后发送 `result=blocked_by_operator_gap`。npu-optimizer 通过 L1 和复测确认 CPU 回退或性能缺口后发送 `result=performance_operator_gap`。两类报告均包含 `model_id`、`adaptation_path`、`operator`、`gap_artifact=operators/<operator>/operator_gap.json` 和 `caller`。待确认的线索留在原任务继续诊断。
+2. 核对报告的模型、路径和 caller 与当前任务一致，并运行 `uv run python scripts/check_operator_gap.py --adapt <adaptation_path> --operator <operator>`。证据齐备后按需启动 cannbot-adapter，带原定位字段和写入边界派发 `action=fix_operator_gap` 或 `action=fix_perf_operator_gap`。同一模型、阶段、算子只协调一项在途修复。原任务等待回传期间保留 owner 和心跳。
+3. cannbot-adapter 先复现，再依次验证标准 PyTorch、单一原生 torch_npu 接口和社区方案。社区检索完整且未找到兼容方案时才进入 CANNBot 自研。
+4. cannbot-adapter 回报 `result=operator_patch_ready` 后，向原 caller 发送 `action=verify_operator_patch`，附定位字段、方法、启用方式和验证工件。在原模型路径验收成功后，由 caller 回报 `result=operator_gap_fixed` 及 `acceptance.json`。核对定位字段与原任务吻合，再运行 `uv run python scripts/check_operator_acceptance.py --adapt <adaptation_path> --stage <original_stage> --model-id <model_id> --operator <operator>` 确认单项证据。该阶段正常完成时由看板检查所有相关算子。
+5. 收到 `search_incomplete`、`operator_gap_unconfirmed`、`operator_patch_failed` 时，保留现场和工件，通知原 caller 补证、修复或复验。需等待外部条件时按该阶段现行流程回到 `pending`，在原因里记录缺口工件及续跑条件。`operator_gap_unresolvable` 仍按实际不适用证据和阶段规则处理。
 
 ### 0.11 关键概念对比
 

@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -41,11 +43,12 @@ operator_acceptance = load_module("operator_acceptance", PROJECT_ROOT / "scripts
 
 
 class FallbackAnalysisTests(unittest.TestCase):
-    def analyze(self, events, filename="trace_npu_fp32_pretrained_random.json"):
+    def analyze(self, events, filename="trace_npu_fp32_pretrained_random.json", **kwargs):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / filename
-            path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
-            return benchmark_tool.analyze_trace_for_fallback(path, quiet=True)
+            payload = events if isinstance(events, dict) else {"traceEvents": events}
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            return benchmark_tool.analyze_trace_for_fallback(path, quiet=True, **kwargs)
 
     def test_cpu_dispatch_with_correlated_npu_activity_is_not_fallback(self):
         result = self.analyze(
@@ -64,16 +67,47 @@ class FallbackAnalysisTests(unittest.TestCase):
         self.assertEqual(result["fallback_confidence"], "suspected")
         self.assertEqual(result["suspected_fallback_ops"], ["custom_reduce"])
 
-    def test_correlated_transfer_confirms_fallback(self):
+    def test_correlated_transfer_is_only_suspected(self):
         result = self.analyze(
             [
                 {"name": "aten::custom_reduce", "cat": "cpu_op", "args": {"Correlation ID": 9}},
                 {"name": "NPU_TO_CPU memcpy", "cat": "Memcpy", "args": {"Correlation ID": 9}},
             ]
         )
-        self.assertTrue(result["has_fallback"])
-        self.assertEqual(result["fallback_ops"], ["custom_reduce"])
-        self.assertEqual(result["fallback_evidence"]["custom_reduce"], ["correlated_host_device_transfer"])
+        self.assertFalse(result["has_fallback"])
+        self.assertEqual(result["suspected_fallback_ops"], ["custom_reduce"])
+        self.assertEqual(result["suspected_fallback_evidence"]["custom_reduce"], ["correlated_host_device_transfer"])
+
+    def test_profiler_id_types_do_not_collide(self):
+        result = self.analyze(
+            [
+                {"name": "aten::custom_reduce", "cat": "cpu_op", "args": {"External id": 7}},
+                {"name": "unrelated", "cat": "NpuOp", "args": {"Correlation ID": 7}},
+            ]
+        )
+        self.assertEqual(result["compute_on_npu"], [])
+        self.assertEqual(result["suspected_fallback_ops"], ["custom_reduce"])
+
+    def test_reused_ids_in_different_host_processes_are_ambiguous(self):
+        result = self.analyze(
+            [
+                {"name": "aten::custom_reduce", "cat": "cpu_op", "pid": 2, "args": {"External id": 7}},
+                {"name": "aten::gelu", "cat": "cpu_op", "pid": 3, "args": {"External id": 7}},
+                {"name": "reduce", "cat": "NpuOp", "pid": 20, "args": {"External id": 7}},
+            ]
+        )
+        self.assertEqual(result["compute_on_npu"], [])
+        self.assertEqual(result["suspected_fallback_ops"], ["custom_reduce", "gelu"])
+
+    def test_aclnn_host_api_does_not_establish_device_execution(self):
+        result = self.analyze(
+            [
+                {"name": "torchvision::nms", "cat": "cpu_op", "args": {"External id": 7}},
+                {"name": "aclnnNms", "cat": "CANN API", "args": {"External id": 7}},
+            ]
+        )
+        self.assertEqual(result["compute_on_npu"], [])
+        self.assertEqual(result["suspected_fallback_ops"], ["torchvision::nms"])
 
     def test_h2d_transfer_alone_does_not_confirm_fallback(self):
         result = self.analyze(
@@ -89,6 +123,57 @@ class FallbackAnalysisTests(unittest.TestCase):
         result = self.analyze([{"name": "aten::segment_reduce", "cat": "cpu_op", "args": {"message": "fallback to CPU"}}])
         self.assertTrue(result["has_fallback"])
         self.assertEqual(result["fallback_evidence"]["segment_reduce"], ["explicit_fallback_marker"])
+
+    def test_runtime_fallback_marker_on_dispatch_op(self):
+        result = self.analyze([{"name": "aten::linear", "cat": "cpu_op", "args": {"message": "The operator is not supported and will fall back to run on the CPU"}}])
+        self.assertEqual(result["fallback_ops"], ["linear"])
+
+    def test_fallback_false_is_not_a_marker(self):
+        result = self.analyze([{"name": "aten::segment_reduce", "cat": "cpu_op", "args": {"fallback": False}}])
+        self.assertEqual(result["fallback_confidence"], "suspected")
+
+    def test_generic_profiler_trace_uses_run_metadata(self):
+        result = self.analyze(
+            {
+                "metadata": {"device": "npu:3"},
+                "traceEvents": [
+                    {"name": "aten::custom_reduce", "cat": "cpu_op", "args": {"External id": 7}},
+                    {"name": "reduce", "cat": "NpuOp", "args": {"External id": 7}},
+                ],
+            },
+            filename="trace_view.json",
+        )
+        self.assertTrue(result["fallback_applicable"])
+        self.assertEqual(result["device"], "npu:3")
+        self.assertEqual(result["compute_on_npu"], ["custom_reduce"])
+
+    def test_ascend_trace_links_exact_cpu_events_to_compute_and_copies(self):
+        events = [
+            {"name": "aten::gelu", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 4, "ts": "10.000"},
+            {"name": "aten::custom_reduce", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 7, "ts": "10.000"},
+            {"name": "torch_to_npu", "cat": "async_npu", "ph": "s", "id": 21, "pid": 2, "tid": 4, "ts": 10},
+            {"name": "torch_to_npu", "cat": "async_npu", "ph": "s", "id": 22, "pid": 2, "tid": 7, "ts": 10},
+            {"name": "torch_to_npu", "cat": "async_npu", "ph": "f", "id": 21, "pid": 20, "tid": 1, "ts": "11.500"},
+            {"name": "torch_to_npu", "cat": "async_npu", "ph": "f", "id": 22, "pid": 20, "tid": 1, "ts": "12.500"},
+            {"name": "Gelu", "cat": "Ascend Hardware", "ph": "X", "pid": 20, "tid": 1, "ts": 11.5},
+            {"name": "MemcpyAsync", "cat": "Ascend Hardware", "ph": "X", "pid": 20, "tid": 1, "ts": 12.5, "args": {"Memcpy Type": "DeviceToHost"}},
+        ]
+        result = self.analyze(events, filename="trace_view.json", device="npu")
+        self.assertFalse(result["has_fallback"])
+        self.assertEqual(result["compute_on_npu"], ["gelu"])
+        self.assertEqual(result["suspected_fallback_evidence"], {"custom_reduce": ["correlated_host_device_transfer"]})
+
+    def test_generic_profiler_trace_cli_accepts_device(self):
+        events = [{"name": "aten::segment_reduce", "cat": "cpu_op", "args": {"message": "fallback to CPU"}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace_view.json"
+            path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["benchmark_tool.py", "trace", str(path), "--device", "npu:2", "-j"]), contextlib.redirect_stdout(output):
+                benchmark_tool.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["device"], "npu:2")
+        self.assertEqual(result["fallback_ops"], ["segment_reduce"])
 
     def test_explicit_marker_takes_precedence_over_correlated_npu_activity(self):
         result = self.analyze(
