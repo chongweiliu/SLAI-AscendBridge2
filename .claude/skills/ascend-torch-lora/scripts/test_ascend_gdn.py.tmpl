@@ -1,0 +1,58 @@
+# test_ascend_gdn.py.tmpl — AscendC GDN shim 数值门（前向 cosine + 反向梯度 cosine）
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AscendC GDN shim 数值门：前向 cosine + 反向梯度 cosine（vs transformers 参考实现）。"""
+import os, sys, time
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+os.environ.setdefault("TASK_QUEUE_ENABLE", "1")
+
+WS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+import torch
+import torch_npu  # noqa: F401
+
+# 1) 先不挂 shim，导入 transformers 的参考实现（装饰器此时解析到 torch fallback）
+import transformers.models.qwen3_5.modeling_qwen3_5 as M
+ref_fn = M.torch_chunk_gated_delta_rule
+
+# 2) 再挂 shim，导入 fla
+sys.path.insert(0, os.path.join(WS, "ascend_shims"))
+import fla  # noqa: E402
+
+torch.npu.set_device("npu:0")
+torch.manual_seed(0)
+
+B, T, H, D = 1, 128, 16, 128
+dev = "npu:0"
+q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+beta = torch.rand(B, T, H, dtype=torch.bfloat16, device=dev).sigmoid()
+g = (-torch.rand(B, T, H, dtype=torch.float32, device=dev)).contiguous()
+
+def cos(a, b):
+    a = a.float().flatten(); b = b.float().flatten()
+    return float((a @ b) / (a.norm() * b.norm() + 1e-12))
+
+# ---- 前向 ----
+q1, k1, v1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+b1, g1 = beta.clone().requires_grad_(True), g.clone().requires_grad_(True)
+t0 = time.time()
+o_ref, _ = ref_fn(q1, k1, v1, g=g1, beta=b1, use_qk_l2norm_in_kernel=True)
+torch.npu.synchronize(); t_ref = time.time() - t0
+
+q2, k2, v2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+b2, g2 = beta.clone().requires_grad_(True), g.clone().requires_grad_(True)
+t0 = time.time()
+o_asc, _ = fla.chunk_gated_delta_rule(q2, k2, v2, g2, b2, use_qk_l2norm_in_kernel=True)
+torch.npu.synchronize(); t_asc = time.time() - t0
+
+print(f"[fwd] ref={t_ref*1000:.1f}ms asc={t_asc*1000:.1f}ms cosine={cos(o_ref,o_asc):.6f} maxabs={float((o_ref.float()-o_asc.float()).abs().max()):.4e}")
+
+# ---- 反向 ----
+loss_ref = o_ref.float().square().mean(); loss_ref.backward(); torch.npu.synchronize()
+loss_asc = o_asc.float().square().mean(); loss_asc.backward(); torch.npu.synchronize()
+for name, a, b in [("dq", q1.grad, q2.grad), ("dk", k1.grad, k2.grad),
+                   ("dv", v1.grad, v2.grad), ("dbeta", b1.grad, b2.grad),
+                   ("dg", g1.grad, g2.grad)]:
+    print(f"[bwd] {name:5s} cosine={cos(a,b):.6f} maxabs={float((a.float()-b.float()).abs().max()):.4e}")
