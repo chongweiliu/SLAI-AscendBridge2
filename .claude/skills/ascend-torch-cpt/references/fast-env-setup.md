@@ -36,6 +36,13 @@
 3. **wheelhouse 离线复用**：首次 `--save-wheels` 缓存到 `../wheelhouse`（约 288 MB），
    后续同机多模型 `--offline` 秒装。
 
+> **CPT 专属：默认同时装 torchvision / torchaudio。** `cpt_train.py.tmpl` 与
+> `eval_cpt.py.tmpl` 默认 `import torchaudio, torchvision`（`STUB_MM_FALLBACK=1` 才打桩）。
+> 脚本按 torch 主版本**自动匹配**：2.10→torchvision 0.25.0 / torchaudio 2.10.0；
+> 2.11→0.26.0 / 2.11.0；2.12→0.27.0 / 2.11.0（torchaudio 2.12 尚未发布，按 #43 用 2.11.0）。
+> 两者也用 `--no-deps` 从 CPU 索引安装，避免重新解析 torch 的 nvidia 依赖。
+> `--mm-packages ""` 可跳过（纯文本且不 import 时）；显式传字符串可覆盖自动匹配。
+
 ## 命令
 
 ```bash
@@ -62,9 +69,19 @@ python scripts/env_setup.py --venv .venv --wheelhouse ../wheelhouse --offline
 | 优化前（官方 PyPI 裸装） | 31 min | CUDA torch + 2.8 GB nvidia |
 | 冷装（含首次 `--save-wheels`） | **3.7 min** | 219.7 s |
 | 冷装（不存 wheel） | ~2.7 min | — |
-| wheelhouse 离线装 | **1.6 min** | 95.3 s，含建 venv 与 NPU 验证 |
+| wheelhouse 离线装 | **1.6 min** | **96.1 s**，含 torchvision/torchaudio（1.6 s）与 NPU 验证 |
 
 venv 体积 1.4 GB（原 CUDA 方案 5.0 GB，零 nvidia 包）。耗时明细写入 `logs/env_setup.json`。
+
+## 业务冒烟（2026-12-02，910B3）
+
+用本脚本创建的 venv 直接跑 `cpt_train.py.tmpl` 1 步（Qwen3.5-0.8B，seq 128）：
+
+- 导入链：`torch 2.11.0+cpu` / `torch_npu 2.11.0` / `torchvision 0.26.0+cpu` /
+  `torchaudio 2.11.0+cpu` / `transformers 5.16.1` / `peft 0.20.0`，`torch.npu.is_available()=True`、matmul 正常。
+- 训练：loss **3.3954** @ step0，11.7 s/step，`NpuFusedAdamW` + fp32/bf16 autocast + grad-ckpt，
+  正常产出 `cpt_model_state.pt` / `ckpt_latest.pt`。
+- 说明：训练模板默认 `import torchaudio/torchvision`，因此这两个包是 CPT 环境的必需项（不是可选项）。
 
 ## 与其它文档的关系
 
