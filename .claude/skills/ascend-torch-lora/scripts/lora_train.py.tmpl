@@ -22,6 +22,9 @@ from peft import LoraConfig, get_peft_model
 
 # ====== 可配置参数（环境变量覆盖） ======
 MODEL_DIR = os.environ.get("MODEL_DIR", "/mnt/model/Qwen3.5-0.8B")          # 必填：模型权重路径
+# 可选：GDN 参考实现的 chunk_size。短序列下 32 比 64 快约 15%（数学等价）。
+# 仅对 Qwen3.5 混合线性注意力生效；其它模型忽略。
+GDN_CHUNK = int(os.environ.get("GDN_CHUNK_SIZE", "0") or 0)
 WS = os.environ.get("WS_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DATA = os.environ.get("DATA_FILE", os.path.join(WS, "outputs", "train.jsonl"))
 OUT_DIR = os.environ.get("OUT_DIR", os.path.join(WS, "outputs"))
@@ -137,7 +140,23 @@ def main():
     x = torch.randn(8, 8, device=DEV)
     print(f"[env] matmul ok sum={(x @ x).sum().item():.3f}", flush=True)
 
+    if GDN_CHUNK:
+        # Qwen3.5 混合线性注意力：缩短参考实现 chunk_size 可减少 Python 循环开销。
+        try:
+            import transformers.models.qwen3_5.modeling_qwen3_5 as _qwen_mod
+            _orig_chunk = _qwen_mod.torch_chunk_gated_delta_rule
+
+            def _chunk_with_size(*a, **kw):
+                kw.setdefault("chunk_size", GDN_CHUNK)
+                return _orig_chunk(*a, **kw)
+
+            _qwen_mod.torch_chunk_gated_delta_rule = _chunk_with_size
+            print(f"[opt] GDN chunk_size={GDN_CHUNK}", flush=True)
+        except Exception as e:  # 非 qwen3_5 模型或 transformers 版本差异
+            print(f"[opt] GDN chunk patch skipped: {e}", flush=True)
+
     tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=True)
+    PAD_ID = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if tok.chat_template is None:  # 无模板模型(如 OLMoE-0924)：注入简单 User/Assistant 模板
         # 与 validate.py.tmpl 的注入保持一致；掩码用 ASSISTANT_START='Assistant: '/ASSISTANT_END='<|endoftext|>'
         # 详见 references/pitfalls.md #30
@@ -217,13 +236,19 @@ def main():
         for _ in range(GRAD_ACCUM):
             if step >= NUM_STEPS:
                 break
-            ex = examples[rng.randint(0, n - 1)]
-            ids = ex["input_ids"][:MAX_LEN].to(INPUT_DEV)
-            lbl = ex["labels"][:MAX_LEN].to(INPUT_DEV)
-            attn = ex["attn"][:MAX_LEN].to(INPUT_DEV)
+            # micro-batch >1：摊薄 eager 小算子调度开销（短序列下 batch 1→4 步时几乎不变）
+            batch_ex = [examples[rng.randint(0, n - 1)] for _ in range(BATCH_SIZE)]
+            maxlen = max(min(len(ex["input_ids"]), MAX_LEN) for ex in batch_ex)
+            ids = torch.full((BATCH_SIZE, maxlen), PAD_ID, dtype=torch.long, device=INPUT_DEV)
+            lbl = torch.full((BATCH_SIZE, maxlen), -100, dtype=torch.long, device=INPUT_DEV)
+            attn = torch.zeros((BATCH_SIZE, maxlen), dtype=torch.long, device=INPUT_DEV)
+            for bi, ex in enumerate(batch_ex):
+                L = min(len(ex["input_ids"]), maxlen)
+                ids[bi, :L] = ex["input_ids"][:L].to(INPUT_DEV)
+                lbl[bi, :L] = ex["labels"][:L].to(INPUT_DEV)
+                attn[bi, :L] = 1
             with torch.autocast("npu", dtype=torch.bfloat16):
-                out = model(input_ids=ids.unsqueeze(0), attention_mask=attn.unsqueeze(0),
-                            labels=lbl.unsqueeze(0))
+                out = model(input_ids=ids, attention_mask=attn, labels=lbl)
                 loss = out.loss / GRAD_ACCUM
             loss.backward()
             accum_loss += out.loss.item()

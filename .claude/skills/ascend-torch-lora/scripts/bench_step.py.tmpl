@@ -1,0 +1,97 @@
+# bench_step.py.tmpl — 单步 forward/backward/GDN 占比剖析（micro-batch 调优前先跑）
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""单步性能剖析：forward/backward 占比、eager vs sdpa、GDN fallback 累计耗时。"""
+import os, sys, json, time, statistics
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+os.environ.setdefault("TASK_QUEUE_ENABLE", "1")
+os.environ.setdefault("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+import torch, torch_npu
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import transformers.models.qwen3_5.modeling_qwen3_5 as M
+from peft import LoraConfig, get_peft_model
+
+WS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL = os.environ["MODEL_DIR"]
+ATTN = os.environ.get("ATTN_IMPL", "eager")
+DEV = "npu:0"
+torch.npu.set_device(DEV)
+
+tok = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+line = open(os.path.join(WS, "outputs", "train.jsonl"), encoding="utf-8").readline()
+msgs = json.loads(line)["messages"]
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    apply_mask_to_padding_states, causal_conv1d_fn, torch_chunk_gated_delta_rule,
+)
+# 字符偏移 mask
+ASTART = "<|im_start|>assistant\n"; AEND = "<|im_end|>"
+rendered = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+enc = tok(rendered, return_offsets_mapping=True, add_special_tokens=False)
+ids = enc["input_ids"]; offs = enc["offset_mapping"]
+spans, pos = [], 0
+while True:
+    i = rendered.find(ASTART, pos)
+    if i == -1: break
+    e = rendered.find(AEND, i)
+    if e == -1: break
+    end = e + len(AEND)
+    if end < len(rendered) and rendered[end] == "\n": end += 1
+    spans.append((i, end)); pos = end
+labels = [-100] * len(ids)
+for ti, (cs, ce) in enumerate(offs):
+    if cs == ce: continue
+    for a, b in spans:
+        if cs < b and ce > a: labels[ti] = ids[ti]; break
+B = int(os.environ.get("BATCH", "1"))
+ids_t = torch.tensor(ids).unsqueeze(0).repeat(B, 1).to(DEV)
+lbl_t = torch.tensor(labels).unsqueeze(0).repeat(B, 1).to(DEV)
+attn_t = torch.ones_like(ids_t)
+CHUNK = os.environ.get("CHUNK_SIZE", "")
+
+# GDN 计时包装
+gdn_time = [0.0]; gdn_calls = [0]
+_orig_gdn = M.torch_chunk_gated_delta_rule
+def timed_gdn(*a, **kw):
+    t = time.time()
+    if CHUNK and "chunk_size" not in kw:
+        kw["chunk_size"] = int(CHUNK)
+    r = _orig_gdn(*a, **kw)
+    torch.npu.synchronize()
+    gdn_time[0] += time.time() - t; gdn_calls[0] += 1
+    return r
+M.torch_chunk_gated_delta_rule = timed_gdn
+
+t = time.time()
+model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, trust_remote_code=True,
+                                             attn_implementation=ATTN, low_cpu_mem_usage=True).to(DEV)
+print(f"[load] attn={ATTN} {time.time()-t:.1f}s", flush=True)
+targets = ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj","out_proj",
+           "in_proj_qkv","in_proj_a","in_proj_b","in_proj_z","lm_head"]
+linear = {n.split(".")[-1] for n, m in model.named_modules() if type(m).__name__ == "Linear"}
+targets = [c for c in targets if c in linear]
+model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05,
+                                         target_modules=targets, bias="none", task_type="CAUSAL_LM"))
+model.train(); model.config.use_cache = False
+params = [p for p in model.parameters() if p.requires_grad]
+
+def one_step(warm=False):
+    gdn_time[0] = 0.0; gdn_calls[0] = 0
+    torch.npu.synchronize(); t0 = time.time()
+    with torch.autocast("npu", dtype=torch.bfloat16):
+        out = model(input_ids=ids_t, attention_mask=attn_t, labels=lbl_t)
+    torch.npu.synchronize(); tf = time.time() - t0
+    t0 = time.time(); out.loss.backward(); torch.npu.synchronize(); tb = time.time() - t0
+    for g in params: g.grad = None
+    if warm:
+        print(f"[warm] loss={out.loss.item():.4f} fwd={tf:.3f}s bwd={tb:.3f}s gdn={gdn_time[0]:.3f}s calls={gdn_calls[0]}", flush=True)
+    return tf, tb, out.loss.item(), gdn_time[0], gdn_calls[0]
+
+one_step(warm=True)
+fs, bs, ls, gs, gc = [], [], [], [], []
+for _ in range(3):
+    f, b, l, g, c = one_step()
+    fs.append(f); bs.append(b); ls.append(l); gs.append(g); gc.append(c)
+print(f"[result] attn={ATTN} batch={B} chunk={CHUNK or 'default64'} fwd={statistics.mean(fs):.3f}s bwd={statistics.mean(bs):.3f}s "
+      f"step={statistics.mean(fs)+statistics.mean(bs):.3f}s loss={statistics.mean(ls):.4f} "
+      f"gdn={statistics.mean(gs):.3f}s ({statistics.mean(gs)/(statistics.mean(fs)+statistics.mean(bs))*100:.0f}%) calls={gc[0]}")
+print(f"[mem] peak={torch.npu.max_memory_allocated()/2**30:.2f}GB")

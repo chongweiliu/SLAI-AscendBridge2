@@ -681,3 +681,30 @@ release-validated matrix`。
    再补 torch 运行时小依赖 `filelock typing-extensions "setuptools<82" sympy networkx jinja2 fsspec`；
 4. `--save-wheels` 落 wheelhouse，后续 `--offline` 秒装。
 实测 31 min → 冷装 3.7 min / 离线 1.6 min。注意阿里云镜像对 `torch_npu` 可能 404（同步不全），华为云/TUNA 更稳。
+
+## #71 30 步训练 27.5s/step 的根因不是"没用 NPU"：库级 GDN fallback + eager 小算子调度；安全提速用 micro-batch + chunk32（2026-12-02，Qwen3.5-0.8B/910B3）
+
+**症状**：0.8B 模型 30 步训练 825s（27.5s/step），用户怀疑没有使用昇腾 NPU 接口。
+**排查**：
+1. NPU **确实在用**：`torch.npu.is_available()` True、matmul 在 `npu:0`、`NpuFusedAdamW`、
+   bf16 autocast、峰值显存正常。
+2. 慢在库级算子 fallback：transformers 5.16.1 的 Qwen3.5 GDN 因未安装 `fla`/`causal_conv1d`
+   走纯 PyTorch 参考实现（float32 + 64 次 Python 循环 + 逐 chunk 循环，18 个线性注意力层）。
+3. `torch_npu.npu_chunk_gated_delta_rule` 官方文档标注**仅推理场景**且约束 `L_i ≤ 8`，
+   **不能替代训练 prefill**。
+4. 单微步剖析（T≈270，B=1）：forward 1.11s + backward 1.64s = 2.76s，其中 GDN 0.80s（29%）；
+   batch 1→4 步时 2.76→2.89s（几乎不变）→ 瓶颈是 **eager 小算子调度开销**，不是 NPU 算力。
+   `attn_implementation="sdpa"` 无收益（2.76s）。
+5. `fla_npu 26.9.0` stage-wise 路径复测：前向 cosine 0.99998，但反向 dq/dk/dv cosine≈0、
+   dbeta/dg≈0.5 —— **未过反向数值门**，不可用于训练（与 #65/#68 的加速结论不矛盾，
+   但说明不同 transformers/wheel 组合必须逐次复验；启用前按 references/ascend-kernel-integration.md
+   的四道数值门检查）。
+**解决**（安全、语义不变）：
+- `BATCH_SIZE=4` + `GRAD_ACCUM=2`（有效 batch 仍为 8），摊薄 eager 调度开销；
+- `GDN_CHUNK_SIZE=32`（短序列比 64 快约 15%，数学等价）；
+- 实测 30 步 **825.3s → 170.8s（4.83×）**、5.69s/step；loss 2.156→0.996（首5/末5 -46%），
+  与旧版轨迹一致；同 held-out ROUGE-L 0.397→0.384（基本不变）。
+- `scripts/lora_train.py.tmpl` 已支持 `BATCH_SIZE>1` 与 `GDN_CHUNK_SIZE`；
+  `scripts/bench_step.py.tmpl` 可做单步 forward/backward/GDN 占比剖析。
+**注意**：增大 micro-batch 时保持 `BATCH_SIZE × GRAD_ACCUM` 不变；batch=4 在 0.8B 上峰值显存
+约 18.8GB，更大模型按显存调整。不要用"未过反向门"的 AscendC 路径换速度。

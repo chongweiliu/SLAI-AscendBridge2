@@ -219,3 +219,30 @@ def causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs
 - [ ] 前向/反向/conv/首步 loss 四项数值门
 - [ ] 全量步时、显存、验证对比
 - [ ] SUMMARY 记录包、shim、验证数字、质量权衡
+
+## 2026-12-02 复测 caveat：同 wheel 的 stage-wise 反向未过门
+
+> 环境：Qwen3.5-0.8B，transformers **5.16.1**，torch 2.11.0+cpu，torch_npu 2.11.0，
+> CANN 9.0.1，`flash-linear-attention-npu-a2==26.9.0`（本地 wheel）。
+
+| 数值门 | 结果 | 判定 |
+|---|---|---|
+| 前向 cosine（vs transformers 参考） | **0.999984** | ✅ |
+| 反向 dq cosine | 0.0006 | ❌ |
+| 反向 dk cosine | -0.0003 | ❌ |
+| 反向 dv cosine | -0.0002 | ❌ |
+| 反向 dbeta cosine | 0.50 | ❌ |
+| 反向 dg cosine | 0.45 | ❌ |
+
+现象：前向数值几乎一致，但 stage-wise 反向方向与参考实现不一致（梯度范数接近、cosine≈0），
+说明当前 wheel 的反向算子布局/语义与 `gdn_example.py`（面向另一版 API）不匹配；该 wheel
+也未导出 combined `chunk_gated_delta_rule_bwd`。
+
+**处理原则**：
+1. **不得**用未过反向门的 AscendC 路径训练（错误梯度比慢更危险）。
+2. 启用任何 AscendC GDN 前，先跑 `scripts/test_ascend_gdn.py.tmpl`：
+   要求前向 cosine ≥ 0.999 **且** 反向 dq/dk/dv/dbeta/dg cosine ≥ 0.99。
+3. 该组合下改用安全提速（不改数值路径）：
+   `BATCH_SIZE=4 + GRAD_ACCUM=2`（有效 batch 不变）+ `GDN_CHUNK_SIZE=32`；
+   实测 30 步 825.3s→170.8s（**4.83×**），loss 2.156→0.996，验证 ROUGE-L 0.397→0.384。
+4. 若上游发布匹配当前 `ascendc` API 的 wheel，按本文前四节重新过门后再启用（预期再 ~1.4×）。
