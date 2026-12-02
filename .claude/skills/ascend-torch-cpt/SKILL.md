@@ -77,6 +77,12 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 - 卡间互联：`hccn_tool -i <id> -ip -g`（"no ip preset"=只能慢速 PCIe #23，影响并行选型）；真实核数用 `nproc --all`（#22）。
 - torch/torch_npu/transformers 版本与解释器路径；torchvision/torchaudio 须与 torch ABI 匹配（对应版本表 #39/#43）；CANN env 条件 source 后以 `torch.npu.is_available()` 验证（#41）。
 - 必设环境变量：`TORCH_DEVICE_BACKEND_AUTOLOAD=0`、`TASK_QUEUE_ENABLE=1`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`（FSDP2 例外，见 #77，模板已内置守卫）。torchair 依赖清单见 references/fusion-api.md。
+- **建 venv / 装依赖（推荐 `scripts/env_setup.py`，实测 31 min → 冷装 3.7 min / 离线 1.6 min）**：镜像 **16 MB Range 实测测速**选最快源 → torch 装 **官方 CPU wheel `torch==X+cpu`**（148 MB、零 nvidia；`+cpu` 不影响 NPU，见 #40/#43）→ `torch_npu` / `peft` / `accelerate` 按需 `--no-deps`（避免 pip 顺带拉回 nvidia）→ `--save-wheels` 落 wheelhouse 供后续 `--offline` 秒装。详见 references/fast-env-setup.md。
+  ```bash
+  python scripts/env_setup.py --venv .venv --torch 2.11.0 --torch-npu 2.11.0 \
+      --packages "transformers==5.16.1 accelerate matplotlib sentencepiece protobuf decorator scipy attrs psutil" \
+      --wheelhouse ../wheelhouse --save-wheels
+  ```
 - 用 `scripts/run_env.sh.tmpl` 生成统一入口。
 - **库级 kernel 检查**：若模型使用 fla/causal_conv1d/mamba-ssm（Qwen3.5/GDN 等），先 `grep -i "falling back" logs/*.log` 并跑 readiness gate；按 references/ascend-kernel-integration.md 接 AscendC（预编译包 + 包名 shim + PYTHONPATH），不要只靠 grad-ckpt 压激活。
 
@@ -200,6 +206,7 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 
 ## references（按需读）
 - `references/pitfalls.md` — 踩坑清单（**按症状 grep 取相关条目，勿通读**）
+- `references/fast-env-setup.md` — 快速建 venv：镜像实测测速 + CPU torch wheel + `--no-deps` + wheelhouse 离线复用（31 min → 3.7 / 1.6 min）
 - `references/fusion-api.md` — torch_npu 融合 API + torchair 图模式
 - `references/ascend-kernel-integration.md` — 库级 kernel（fla/causal_conv1d/mamba-ssm）昇腾优先接入：torch_npu 盘点 → AscendC 包/gitcode → 包名 shim → 数值门 → 全量对比
 - `references/npu-op-discovery.md` — 三步算子发现法（本机 CANN/torch_npu → gitcode/AscendC → 文档案例；fallback 最后）
