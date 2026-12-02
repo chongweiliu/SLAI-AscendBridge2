@@ -22,6 +22,8 @@ export REPO_ROOT=__REPO_ROOT__                      # SLAI-AscendBridge2 仓库�
 export MODEL_NAME=__MODEL_NAME__                    # 模型名(权重路径最后一段)
 export WS_DIR=${REPO_ROOT}/training-ws/${MODEL_NAME}-cpt
 mkdir -p ${WS_DIR}/logs ${WS_DIR}/outputs
+# 库级 kernel shim（fla/causal_conv1d 等 AscendC 接入）：使用时把 ascend_shims 前置，未使用可注释
+# export PYTHONPATH=${WS_DIR}/ascend_shims:${PYTHONPATH}
 # 任务参数
 export MODEL_DIR=__MODEL_DIR__
 export DATA_FILE=__DATA_FILE__

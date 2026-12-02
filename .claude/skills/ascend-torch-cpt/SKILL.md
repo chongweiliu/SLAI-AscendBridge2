@@ -1,6 +1,6 @@
 ---
 name: ascend-torch-cpt
-description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTorch + torch_npu 对任意 HuggingFace 模型做继续预训练（Continued Pre-Training, CPT）的端到端技能。用户只需给出【模型权重路径】+【训练数据集路径】即可启动：自动探测环境/依赖、（按需下载模型与语料）、语料格式自动转换、训练脚本自动生成、单卡/DDP/FSDP2 自动选型、torch_npu 融合路径（NpuFusedAdamW、SDPA→npu fusion attention、TASK_QUEUE）、超参自动择优、默认产出 loss 曲线图+公网可访问直链（catbox.moe/0x0.st/uguu.se 顺序尝试，外网全不通则降级表格展示）、概要总结、训练前后 PPL/acc/F1 评估。只要用户要在昇腾上“继续预训练/二次预训练/CPT/再喂点领域语料训一轮 某模型”，或提到 NPU 训练 + 模型 + 语料 + DDP/FSDP/融合算子/loss 曲线/评估，就应使用本技能——即使用户没明说“skill”。也用于“评估继续预训练效果”“NPU 上 DDP 训练”“昇腾 CPT 踩坑”等。本技能基于 PyTorch 与 torch_npu（不是 CUDA/megatron/deepspeed）。
+description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTorch + torch_npu 对任意 HuggingFace 模型做继续预训练（Continued Pre-Training, CPT）的端到端技能。用户只需给出【模型权重路径】+【训练数据集路径】即可启动：自动探测环境/依赖、（按需下载模型与语料）、语料格式自动转换、训练脚本自动生成、单卡/DDP/FSDP2 自动选型、torch_npu 融合路径（NpuFusedAdamW、SDPA→npu fusion attention、TASK_QUEUE）、**transformers 5.x 库级 kernel（fla/causal_conv1d/mamba-ssm）优先接昇腾 AscendC（fla_npu 等）并用包名 shim 接入，最后才 fallback**、超参自动择优、默认产出 loss 曲线图+公网可访问直链（catbox.moe/0x0.st/uguu.se 顺序尝试，外网全不通则降级表格展示）、概要总结、训练前后 PPL/acc/F1 评估。只要用户要在昇腾上“继续预训练/二次预训练/CPT/再喂点领域语料训一轮 某模型”，或提到 NPU 训练 + 模型 + 语料 + DDP/FSDP/融合算子/loss 曲线/评估，就应使用本技能——即使用户没明说“skill”。也用于“评估继续预训练效果”“NPU 上 DDP 训练”“昇腾 CPT 踩坑”等。本技能基于 PyTorch 与 torch_npu（不是 CUDA/megatron/deepspeed）。
 ---
 
 # Ascend NPU 继续预训练（CPT）技能
@@ -33,7 +33,7 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 
 1. **先 Eager 基线，再谈融合/图模式。** 任何融合路径只在 Eager 单卡能跑通、loss 正常后才上；没基线时不要归因到融合层。
 2. **精度优先于速度。** 融合算子/图模式若改变数值，先用域内指标校验一致性再接受加速比（纯 bf16 前向会数值崩，见 pitfalls #4）。
-3. **不装 CUDA 专属核。** flash-linear-attention / causal-conv1d 等装不上也无用；走 torch_npu 自己的融合路径（references/fusion-api.md）。
+3. **库级 kernel 优先 Ascend，fallback 最后。** flash-linear-attention / causal-conv1d / mamba-ssm 等不要先装 CUDA 源码包，也不要直接接受 torch fallback：先查 `torch.ops.npu` 原生算子 → AscendC 预编译包（如 `flash-linear-attention-npu-a2`）/ gitcode 接口 → 参考桥接 → 最后才 fallback。接入方式见 references/ascend-kernel-integration.md；三步排查法见 references/npu-op-discovery.md；torch_npu 自身融合路径仍见 references/fusion-api.md。
 4. **每个产物本地预检再交付。** 脚本过 `ast.parse`；真跑前先 `--dry-run` 或 2 步 smoke。
 5. **训练结束必须保存 ckpt**（`cpt_model_state.pt`），否则前后对比评估无 ckpt 可用。DDP 用 `model.module.state_dict()`；FSDP2 用 `DTensor.full_tensor()` 聚合（#20，否则只存 1/N 分片）。
 6. **必须用昇腾 NPU 训练，禁止静默回退 CPU。** 因算子缺失/环境异常确实必须回退时，先向用户说明并征得确认。
@@ -62,6 +62,8 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
     - **视觉/时序/音频专用模型**（dinov2/rtdetr/depth/timesfm/layoutlmv3/whisper/ast/speecht5）→ 各自原生 loss（CE/检测CE/MSE），用对应 `*ForImageClassification` 等类加载。**NPU embedding 所有 index tensor 必须 `torch.long`**（#121）；LayoutLMv3 tokenizer 用 `backend_tokenizer`（#122）；TimesFM 输出取 `full_predictions[:,:,5]`（#123）；音频需 `torchaudio.resample`+float32（#124）；SpeechT5 decoder NPU 不兼容→encoder-only（#125）；**chronos-2** 用 chronos-forecasting 包、forward 带 future_target 返回 quantile loss、H 须 16 倍数（#136）。
 11. **确定性 NPU 崩溃用"插桩→单批复现→二分"定位，变长 batch 必开 expandable_segments**（EE9999/507035 无 Python 堆栈；完整四步法 #79，多区域 checkpoint 反传 bug #78；s/step 渐进劣化特征 #80）。
 
+12. **库级 kernel 训练前先过 readiness gate。** 训练脚本生成后、smoke 前运行 `python scripts/check_ascend_kernels.py --module <transformers modeling 模块> --funcs <装饰函数名>`；退出码 1 说明仍在 fallback，必须按原则 #3 处理。接入 AscendC 后先过前向/反向/首步 loss 数值门（见 references/ascend-kernel-integration.md），再跑正式训练。
+
 ## 工作流（9 阶段，每阶段都要在屏幕实时更新用时表）
 
 ### 阶段 0 · 意图确认与路径核对
@@ -76,6 +78,7 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 - torch/torch_npu/transformers 版本与解释器路径；torchvision/torchaudio 须与 torch ABI 匹配（对应版本表 #39/#43）；CANN env 条件 source 后以 `torch.npu.is_available()` 验证（#41）。
 - 必设环境变量：`TORCH_DEVICE_BACKEND_AUTOLOAD=0`、`TASK_QUEUE_ENABLE=1`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`（FSDP2 例外，见 #77，模板已内置守卫）。torchair 依赖清单见 references/fusion-api.md。
 - 用 `scripts/run_env.sh.tmpl` 生成统一入口。
+- **库级 kernel 检查**：若模型使用 fla/causal_conv1d/mamba-ssm（Qwen3.5/GDN 等），先 `grep -i "falling back" logs/*.log` 并跑 readiness gate；按 references/ascend-kernel-integration.md 接 AscendC（预编译包 + 包名 shim + PYTHONPATH），不要只靠 grad-ckpt 压激活。
 
 > ⏱ **T1**：阶段 0–1 完成后给全程总预估 + 9 阶段 est，写入 `outputs/timing.json` 并打印第一张完整表。
 
@@ -115,6 +118,13 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 - **smoke**：2 步确认前向+反向+优化器 step 全通过、loss 合理再上正式；扩散先对 backbone 与 VAE 分别单组件前向 smoke（抓 NPU 算子问题 #50）。**smoke 的 s/step 不可外推正式用时**（首 import ~90s + NpuFusedAdamW 首步状态初始化 ~10×虚高，取稳态第 2 步, #105）。**连续调优后显存纹丝不动 = 配置分支未生效**（重构硬编码覆盖），先打 `param_bytes/grad_bytes/dtype 分布` 探针与配置对账再调优（#148）。
 - 踩坑先 grep references/pitfalls.md（模板已规避多数）。**大词表(>100K vocab) CE OOM** 先降 bs+梯度累积保持有效 batch，不降 seq_len（#103）；bs 已为 1 时 bf16 直接算 CE、跳过 logits.float() upcast（#154）。**FSDP2 取 transformer 层勿用 getattr 默认值**（急切求值致 AttributeError, #102，模板已修复）。**梯度累积 zero_grad 必须在累积窗口开头**，放 per-micro-batch 循环内会静默丢梯度（#141，模板已修复）。**自定义双头模型照抄官方 finetune 传参会双重错位**（ForCausalLMLoss 内部 shift，t→t+2；全长 inputs+own-position labels + 多头恒等配对）。
 - **官方训练栈首次死锁/OOM → 立即 MINREPRO**（模型+collater+单批显存复现，~20 行）定位是模型需求还是栈问题，**禁止盲调 batch/换卡试错**（#95）；栈级不可用则拆组件自管轻量循环。
+
+### 阶段 6b · 库级 kernel 加速（可选但优先）
+- **触发**：训练日志出现 `falling back to its reference PyTorch implementation`（fla / causal_conv1d / mamba-ssm），或 CPT pitfalls #3 的线性注意力 fallback 显存爆炸。
+- **顺序**：torch_npu 原生算子 → AscendC 预编译包（如 `flash-linear-attention-npu-a2`）/ gitcode → 参考桥接 → 最后 fallback；**禁止直接接受 fallback**。
+- **接入**：在 `training-ws/<模型>-cpt/ascend_shims/` 提供 `fla` / `causal_conv1d` 同名模块，`run_env.sh` 加 `PYTHONPATH`；用 `scripts/check_ascend_kernels.py` 做 readiness gate（退出码 0 才继续）。
+- **验证**：前向 cosine ≥0.999、反向梯度 cosine≈1.0、首步 loss 差 <1e-3；再对比全量步时/显存/域内评估。CPT 全参训练需在同一任务上实测收益。
+- 详见 `references/ascend-kernel-integration.md`。
 
 > **范围声明**：本 skill 覆盖单机多卡（1–8 卡）；多机需 `torchrun --nnodes` + RDMA/HCCL 跨机配置，不在本 skill 范围。
 
@@ -191,6 +201,8 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 ## references（按需读）
 - `references/pitfalls.md` — 踩坑清单（**按症状 grep 取相关条目，勿通读**）
 - `references/fusion-api.md` — torch_npu 融合 API + torchair 图模式
+- `references/ascend-kernel-integration.md` — 库级 kernel（fla/causal_conv1d/mamba-ssm）昇腾优先接入：torch_npu 盘点 → AscendC 包/gitcode → 包名 shim → 数值门 → 全量对比
+- `references/npu-op-discovery.md` — 三步算子发现法（本机 CANN/torch_npu → gitcode/AscendC → 文档案例；fallback 最后）
 - `references/parallel-strategy.md` — 单卡/DDP/FSDP2/模型并行选型与骨架 + 互联探测
 - `references/hyperparam-selection.md` — 超参择优 + OOM 回退阶梯 + 梯度累积
 - `references/data-prep.md` / `references/resume.md` / `references/eval-metrics.md` — 数据边界 / 断点续训 / 评估指标与对比三原则
@@ -200,6 +212,6 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 - `references/text-lm-rl.md` — 文本 LM/音频 LLM RL 后训练（RLHF/GRPO，可选）
 
 ## scripts（标准模板）
-见 `scripts/*.tmpl`，复制到 `${WS_DIR}/` 按当前模型/语料替换占位。模板已规避多数踩坑（set_to_none=False、gradient_as_bucket_view=False、expandable_segments、autocast、grad-ckpt）。`run_env.sh.tmpl` 的 `WS_DIR` 已自动指向 `training-ws/<模型名>-cpt/`；`timing_table.py.tmpl` 用于用时表（核心原则 9）；`robust_download.sh.tmpl` 用于阶段 2 源探测/可靠下载（#88–#90）。
+见 `scripts/*.tmpl`，复制到 `${WS_DIR}/` 按当前模型/语料替换占位。模板已规避多数踩坑（set_to_none=False、gradient_as_bucket_view=False、expandable_segments、autocast、grad-ckpt）。`run_env.sh.tmpl` 的 `WS_DIR` 已自动指向 `training-ws/<模型名>-cpt/`；`timing_table.py.tmpl` 用于用时表（核心原则 9）；`robust_download.sh.tmpl` 用于阶段 2 源探测/可靠下载（#88–#90）；`check_ascend_kernels.py.tmpl` 用于库级 kernel readiness gate（检查 fla/causal_conv1d/mamba-ssm 是否解析到 Ascend 实现，核心原则 12）。
 
 按范式选模板：文本 LM → `prepare_data.py.tmpl`+`cpt_train.py.tmpl`(+fsdp/mp)；**Encoder MLM** → `prepare_data.py.tmpl`+`cpt_mlm.py.tmpl`+`eval_mlm.py.tmpl`；**Seq2Seq** → `prepare_data_seq2seq.py.tmpl`+`cpt_seq2seq.py.tmpl`+`eval_seq2seq.py.tmpl`；扩散 → `prepare_generative_data.py.tmpl`+`cpt_diffusion.py.tmpl`；音频 → `cpt_audio_llm.py.tmpl`。

@@ -15,7 +15,7 @@
 ## 3. 线性注意力 torch fallback 激活显存爆炸（58GB OOM）
 - **症状**：小模型(0.8B) bs=32 seq=320 单卡 OOM 到 58GB。
 - **根因**：hybrid 线性注意力(Qwen3.5/GatedDeltaNet)缺 flash-linear-attention/causal-conv1d 快速核，torch fallback 把中间注意力张量完整物化。
-- **解法**：开梯度检查点（`use_reentrant=False`）压激活峰值；不要靠降 batch_size（保有效 batch）。
+- **解法**：①**首选**接昇腾 AscendC fla/causal_conv1d（`flash-linear-attention-npu-a2`，见 references/ascend-kernel-integration.md 与 #156-#162），从源头消除 fallback 物化；②开梯度检查点（`use_reentrant=False`）压激活峰值作为兜底；③不要靠降 batch_size（保有效 batch）。
 
 ## 4. 纯 bf16 前向数值崩（NLL 为负/NaN）
 - **症状**：模型 `.to(bfloat16)` 后纯前向，PPL=0.01、NLL=-4.5（不可能）或 NaN。
@@ -1145,3 +1145,77 @@ sys.meta_path.insert(0, _StubFinder())
 - **解法**：①`pip install --target <ws>/pylibs --no-deps <pkg>` + `PYTHONPATH=<ws>/pylibs:...` 前置（不动共享 venv）；依赖缺什么补什么（soundfile/librosa 等）；②共享 venv 里找不到依赖时，**先查工作区有没有自带 .venv**（qwen3-tts 案例：librosa 在 `qwen3-tts-cpt/.venv` 里，直接用它的 python 跑）；③`KeyError: 'dtype'` 递归把 config.json 的 `dtype` 键改名 `torch_dtype`（含嵌套子 config）；④非 HF 模型无 `save_pretrained` → `torch.save(state_dict)`，eval 侧对应 `load_state_dict(strict=False)` 并 drop 旧分类头键。
 - **回归检查**：import 模型类成功 + 一次假数据 forward 通过再谈训练。
 - （2026-09-11 chronos-2 / facenet / qwen_tts 三例）
+
+## 156. PyPI `flash-linear-attention[npu]` 会降级 torch / 无 py312 triton-ascend → 用 `flash-linear-attention-npu-a2`（2026-12-01，Qwen3.5-0.8B 实战）
+
+**症状**：`pip install "flash-linear-attention[npu]"` 试图把 torch 降到 2.10.0、torch_npu 降到
+2.10.0.post7，并安装 `triton-ascend==3.6.0`；华为镜像的 triton-ascend 只有 cp310/311/39，
+**Python 3.12 无轮子**，安装失败或被迫降级已验证的 torch 2.11。
+**根因**：`fla-core[npu]` 的 extra 是固定版本矩阵，不兼容本机 CANN 9.0.1 + torch 2.11。
+**解法**：改用 TestPyPI 的 AscendC 预编译包（不锁 torch）：
+```bash
+source /data/cann9/Ascend/cann/set_env.sh
+.venv/bin/pip install --no-deps \
+  -i https://test.pypi.org/simple/ flash-linear-attention-npu-a2==26.9.0
+.venv/bin/pip install protobuf expecttest
+python -c "import fla_npu; from fla_npu.ops import ascendc; print('ok')"
+```
+其他库同理：优先 `*-npu` 预编译包 / gitcode AscendC 仓，不装 CUDA 源码包。
+
+## 157. `fla_npu` 已装但 CPT 训练仍走 torch fallback → 需要 `fla` / `causal_conv1d` 包名 shim（2026-12-01）
+
+**症状**：`import fla_npu` 成功，但 CPT 训练日志仍打印
+`chunk_gated_delta_rule is falling back ... flash-linear-attention is not installed`。
+**根因**：transformers 5.x 的 `use_kernel_func_from_hub_with_fallback` 按**包名**找
+`fla` / `causal_conv1d`，而 AscendC 包名是 `fla_npu`。
+**解法**：在 `training-ws/<模型>-cpt/ascend_shims/` 提供同名模块（`fla/ops/gated_delta_rule`、
+`causal_conv1d.py`）转发到 `fla_npu.ops.ascendc`，`run_env.sh` 加
+`export PYTHONPATH=${WS_DIR}/ascend_shims:${PYTHONPATH}`；用
+`scripts/check_ascend_kernels.py` 验证（退出码 0）。注意 `python -I` 会忽略 PYTHONPATH。
+
+## 158. fla_npu 26.9.0 wheel 缺 combined GDN backward → `use_composite_core=False` 走 stage-wise（2026-12-01）
+
+**症状**：按官方 main 分支 example 导入时报 `cannot import name 'causal_conv1d_fn' /
+'chunk_gated_delta_rule_bwd' from fla_npu.ops.ascendc`；或 combined bwd 未实现。
+**根因**：wheel 26.9.0 暴露的是 `npu_*` 分步算子（fwd_h / fwd_o / dhu / dqkwg / dv_local /
+prepare_wy / recompute_w_u），没有 combined `chunk_gated_delta_rule_bwd`；main 分支 example
+对应更新版本的 API。
+**解法**：① 给 `ascendc` 补别名（`causal_conv1d_fn`→`npu_causal_conv1d` 等）；② combined bwd
+用 stub 占位；③ 调用 `flash_gated_delta_rule(..., use_composite_core=False)`，全部走 wheel
+已有的分步 AscendC 算子。实测前向 cosine 0.99998、反向梯度 cosine≈1.0。
+
+## 159. AscendC causal_conv1d 的 head layout：head_dim=128、head_num=D//128；head_num=D 报 561002（2026-12-01）
+
+**症状**：`aclnnCausalConv1dGetWorkspaceSize failed with aclnnStatus=561002`。
+**根因**：AscendC conv 输出是 `[B, head_num, T, head_dim]`，要求 head_dim 为受支持的
+64/128/256；直接传 `head_num=D` 会得到 head_dim=1，触发参数错误。
+**解法**：`head_dim=128`（D%128==0 时）、`head_num=D//128`；输出
+`permute(0,2,1,3).reshape(B,T,D)` 还原。实测 D=128（head_num=1）vs `F.conv1d`
+cosine 0.999998（silu 0.999995）。
+
+## 160. `python -I` 忽略 PYTHONPATH，shim 导入/预检误报 ModuleNotFoundError（2026-12-01）
+
+**症状**：已 `export PYTHONPATH=.../ascend_shims`，但 `python -I` 下仍
+`ModuleNotFoundError: No module named 'fla'`。
+**根因**：`-I` 隔离环境变量与用户 site，PYTHONPATH 不生效。
+**解法**：测试脚本内 `sys.path.insert(0, shim_dir)`，或用不带 `-I` 的解释器；CPT 的
+`run_env.sh` / 训练脚本不要加 `-I`。
+
+## 161. AscendC 与 fallback 的 loss 漂移：用首步 loss/梯度门槛判定正确性，CPT 全参需实测收益（2026-12-01）
+
+**症状**：AscendC 训练更快，但末步 loss/评估略差（LoRA 实测末步 0.9925→1.0308，
+30 步验证 ROUGE-L 0.3222→0.2645）。
+**根因**：bf16 下不同 kernel 的累加顺序/规约方式不同；CPT 全参更新对微小梯度差异更敏感，
+轨迹会逐步分叉。首步 loss 几乎一致（差 5e-4），反向梯度 cosine≈1.0，说明实现正确。
+**解法**：数值门用 **前向 cosine、反向梯度 cosine、首步 loss**；末步差异只作为“优化轨迹差异”
+报告，不作为实现错误。CPT 需在同一任务上实测步时/显存/域内评估（PPL/acc/F1），质量敏感
+场景增加步数或使用 fallback；报告同时给出速度与质量两组数据。
+
+## 162. `fla_npu` 版本门禁警告：CANN 9.0.1 + torch 2.11 “支持范围内但非发布验证矩阵”（2026-12-01）
+
+**症状**：`import fla_npu` 时 RuntimeWarning：
+`environment (CANN 9.0.1, torch 2.11.0+cpu) is inside the supported range but not in the
+release-validated matrix`。
+**根因**：wheel 的 `_guard.py` 版本矩阵未收录该组合。
+**解法**：非致命；先跑小算子数值测试（前向/反向/conv），通过即可用。若需严格验证矩阵，
+按官方要求对齐 CANN/torch_npu 版本，不要为了消警告降级已验证的 torch 2.11。
