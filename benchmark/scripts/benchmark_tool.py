@@ -22,6 +22,7 @@ import os
 import re
 import sqlite3
 import sys
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -1900,6 +1901,11 @@ _ATEN_OP_ALIASES = {
     "layer_norm": "layernorm",
 }
 _LIGHTWEIGHT_OPS = {
+    "as_strided",
+    "chunk",
+    "split",
+    "split_with_sizes",
+    "t",
     "view",
     "reshape",
     "transpose",
@@ -2038,12 +2044,39 @@ def _torch_to_npu_flows(events: list) -> tuple[set, set]:
             destinations_by_type[position].add(direction)
         elif _is_memcpy(event):
             destinations_by_type[position].add("copy")
-        else:
+        elif _is_npu_activity(event):
             destinations_by_type[position].add("compute")
 
     compute = {start for start, end in links if destinations_by_type.get(end) == {"compute"}}
     device_to_host = {start for start, end in links if destinations_by_type.get(end) == {"d2h"}}
     return compute, device_to_host
+
+
+def _index_flow_timestamps(positions: set) -> dict[tuple[str, str], list[Decimal]]:
+    timeline = defaultdict(list)
+    for pid, tid, timestamp in sorted(positions):
+        timeline[pid, tid].append(timestamp)
+    return timeline
+
+
+def _has_flow_in_event(event: dict, timeline: dict[tuple[str, str], list[Decimal]]) -> bool:
+    # CANN can anchor torch_to_npu at a nested aclnn call. Match within the
+    # owning CPU operator on the same thread, rather than across neighboring calls.
+    position = _trace_position(event) if timeline else None
+    if position is None:
+        return False
+    pid, tid, start = position
+    timestamps = timeline.get((pid, tid), [])
+    first = bisect_left(timestamps, start)
+    if first == len(timestamps):
+        return False
+    if timestamps[first] == start:
+        return True
+    try:
+        duration = Decimal(str(event.get("dur", 0)))
+    except InvalidOperation:
+        return False
+    return duration.is_finite() and 0 <= timestamps[first] - start < duration
 
 
 def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: bool = False, *, device: str | None = None) -> dict:
@@ -2126,6 +2159,8 @@ def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: b
         identifier for event in copy_events["d2h"] for identifier in _event_correlation_ids(event)
     }
     compute_flows, d2h_flows = _torch_to_npu_flows(events) if is_npu_trace else (set(), set())
+    compute_timeline = _index_flow_timestamps(compute_flows)
+    d2h_timeline = _index_flow_timestamps(d2h_flows)
 
     fallback_counts: Counter = Counter()
     npu_backed_counts: Counter = Counter()
@@ -2145,13 +2180,12 @@ def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: b
             continue
         compute_invocations += 1
         correlations = {identifier for identifier in _event_correlation_ids(event) if len(host_processes_by_id.get(identifier, ())) < 2}
-        position = _trace_position(event) if compute_flows or d2h_flows else None
         if explicit_fallback:
             fallback_counts[op] += 1
             fallback_evidence[op].add("explicit_fallback_marker")
-        elif position in compute_flows or correlations & npu_correlation_ids:
+        elif correlations & npu_correlation_ids or _has_flow_in_event(event, compute_timeline):
             npu_backed_counts[op] += 1
-        elif position in d2h_flows or correlations & d2h_correlation_ids:
+        elif correlations & d2h_correlation_ids or _has_flow_in_event(event, d2h_timeline):
             suspected_evidence[op].add("correlated_host_device_transfer")
         else:
             suspected_evidence[op].add("unmatched_compute_event")

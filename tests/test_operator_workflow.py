@@ -149,7 +149,8 @@ class FallbackAnalysisTests(unittest.TestCase):
 
     def test_ascend_trace_links_exact_cpu_events_to_compute_and_copies(self):
         events = [
-            {"name": "aten::gelu", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 4, "ts": "10.000"},
+            {"name": "aten::gelu", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 4, "ts": "9.500", "dur": "1.000"},
+            {"name": "aclnnGelu", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 4, "ts": "10.000", "dur": "0.400"},
             {"name": "aten::custom_reduce", "cat": "cpu_op", "ph": "X", "pid": 2, "tid": 7, "ts": "10.000"},
             {"name": "torch_to_npu", "cat": "async_npu", "ph": "s", "id": 21, "pid": 2, "tid": 4, "ts": 10},
             {"name": "torch_to_npu", "cat": "async_npu", "ph": "s", "id": 22, "pid": 2, "tid": 7, "ts": 10},
