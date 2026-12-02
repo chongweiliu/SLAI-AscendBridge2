@@ -1967,9 +1967,12 @@ def _event_text(event: dict) -> str:
 def _is_npu_activity(event: dict) -> bool:
     name = str(event.get("name", "")).lower()
     category = str(event.get("cat", "")).lower()
+    args = event.get("args")
+    task_type = args.get("Task Type") if isinstance(args, dict) else None
     text = _event_text(event)
     return (
-        category == "npuop"
+        (event.get("ph") == "X" and task_type in ("AI_CORE", "AI_VECTOR_CORE", "AI_CPU"))
+        or category == "npuop"
         or "npu_kernel" in category
         or "ascend hardware" in category
         or ("kernel" in category and (name.startswith(("aclnn", "npu::")) or any(marker in text for marker in ("npu", "ascend", "aicore", "aivector"))))

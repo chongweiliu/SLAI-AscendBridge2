@@ -155,7 +155,7 @@ class FallbackAnalysisTests(unittest.TestCase):
             {"name": "torch_to_npu", "cat": "async_npu", "ph": "s", "id": 22, "pid": 2, "tid": 7, "ts": 10},
             {"name": "torch_to_npu", "cat": "async_npu", "ph": "f", "id": 21, "pid": 20, "tid": 1, "ts": "11.500"},
             {"name": "torch_to_npu", "cat": "async_npu", "ph": "f", "id": 22, "pid": 20, "tid": 1, "ts": "12.500"},
-            {"name": "Gelu", "cat": "Ascend Hardware", "ph": "X", "pid": 20, "tid": 1, "ts": 11.5},
+            {"name": "aclnnGelu_GeluAiCore_Gelu", "ph": "X", "pid": 20, "tid": 1, "ts": 11.5, "args": {"Task Type": "AI_VECTOR_CORE"}},
             {"name": "MemcpyAsync", "cat": "Ascend Hardware", "ph": "X", "pid": 20, "tid": 1, "ts": 12.5, "args": {"Memcpy Type": "DeviceToHost"}},
         ]
         result = self.analyze(events, filename="trace_view.json", device="npu")
