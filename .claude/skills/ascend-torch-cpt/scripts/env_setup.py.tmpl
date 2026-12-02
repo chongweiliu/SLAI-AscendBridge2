@@ -45,8 +45,19 @@ DEFAULT_PACKAGES = (
     "transformers==5.16.1 peft==0.20.0 accelerate matplotlib sentencepiece "
     "protobuf decorator scipy attrs psutil"
 )
+# CPT 的 cpt_train.py.tmpl / eval_cpt.py.tmpl 默认 import torchaudio/torchvision；
+# 必须与 torch 主版本 ABI 匹配（详见 pitfalls #39/#43 对应表）。torch 2.11 ↔
+# torchvision 0.26.x / torchaudio 2.11.0；换 torch 版本时同步改这两个。
+DEFAULT_MM_PACKAGES = "torchvision==0.26.0 torchaudio==2.11.0"
+# torch 主版本 -> (torchvision, torchaudio)；torchaudio 2.12 尚未发布，按 #43 用 2.11.0 兼容
+MM_BY_TORCH = {
+    "2.10": ("0.25.0", "2.10.0"),
+    "2.11": ("0.26.0", "2.11.0"),
+    "2.12": ("0.27.0", "2.11.0"),
+}
 # torch 真正需要的运行时依赖（--no-deps 安装后必须补齐；CUDA/nvidia 依赖全部跳过）
-TORCH_RUNTIME_DEPS = ["filelock", "typing-extensions", "setuptools<82", "sympy", "networkx", "jinja2", "fsspec"]
+TORCH_RUNTIME_DEPS = ["filelock", "typing-extensions", "setuptools<82", "sympy", "networkx", "jinja2", "fsspec",
+                      "numpy", "pillow"]  # numpy/pillow 是 torchvision/torchaudio 的运行时依赖
 BENCH_BYTES = 16 * 1024 * 1024
 
 
@@ -208,6 +219,8 @@ def main():
                     help="CPU 版 torch 索引；有 cpXY/<arch> wheel 时优先（无 nvidia 依赖）")
     ap.add_argument("--torch-build", choices=["cpu", "cuda"], default="cpu")
     ap.add_argument("--packages", default=DEFAULT_PACKAGES)
+    ap.add_argument("--mm-packages", default=None,
+                    help="与 torch ABI 匹配的 torchvision/torchaudio；缺省按 torch 主版本自动匹配，置空字符串可跳过")
     ap.add_argument("--wheelhouse", default="")
     ap.add_argument("--save-wheels", action="store_true", help="安装后把 wheel 缓存到 wheelhouse")
     ap.add_argument("--offline", action="store_true", help="只用 wheelhouse，不访问网络")
@@ -231,7 +244,13 @@ def main():
     all_pkgs = args.packages.split()
     torch_adjacent = [p for p in all_pkgs if p.split("==")[0].strip() in ("peft", "accelerate")]
     rest = [p for p in all_pkgs if p not in torch_adjacent]
-    log(f"packages: rest={rest} torch_adjacent(no-deps)={torch_adjacent}")
+    if args.mm_packages is None:  # 按 torch 主版本自动选 ABI 匹配的 torchvision/torchaudio
+        minor = ".".join(args.torch.split(".")[:2])
+        tv, ta = MM_BY_TORCH.get(minor, ("0.26.0", "2.11.0"))
+        mm_pkgs = [f"torchvision=={tv}", f"torchaudio=={ta}"]
+    else:
+        mm_pkgs = args.mm_packages.split()
+    log(f"packages: rest={rest} torch_adjacent(no-deps)={torch_adjacent} mm(no-deps)={mm_pkgs}")
 
     # 1) venv
     if not os.path.exists(os.path.join(args.venv, "bin", "python")):
@@ -245,7 +264,8 @@ def main():
     log(f"venv: {os.path.abspath(args.venv)} ({py})")
 
     # 2) 选源：wheelhouse 优先，其次测速，最后官方兜底
-    offline = args.offline or wheelhouse_has(wh, ["torch", "torch_npu", "transformers", "peft"])
+    wh_required = ["torch", "torch_npu", "transformers", "peft"] + [p.split("==")[0] for p in mm_pkgs]
+    offline = args.offline or wheelhouse_has(wh, wh_required)
     index_args = []
     if offline and wh:
         log(f"wheelhouse 命中：{wh} -> 离线安装")
@@ -288,6 +308,15 @@ def main():
     else:
         log("torch: CPU wheel 不可用，回退镜像 CUDA build（会随 torch 拉取 nvidia 依赖，较慢）")
         timings["install_torch_s"] = run(pip + ["install"] + index_args + torch_pkgs)
+    # 4b) torchvision / torchaudio：CPT 模板默认 import，必须与 torch ABI 匹配。
+    #     与 torch 一样用 --no-deps（避免顺带解析 torch 的 CUDA 依赖）。
+    if mm_pkgs:
+        if use_cpu:
+            timings["install_mm_s"] = run(
+                pip + ["install"] + torch_index_args + ["--no-deps"] + mm_pkgs
+            )
+        else:
+            timings["install_mm_s"] = run(pip + ["install"] + index_args + ["--no-deps"] + mm_pkgs)
     # 5) 补齐 torch 运行时依赖（小包）
     timings["install_torch_deps_s"] = run(pip + ["install"] + index_args + TORCH_RUNTIME_DEPS)
     # 6) 其余包（transformers/matplotlib/...，依赖由 pip 正常解析；它们不硬依赖 torch）
@@ -308,6 +337,11 @@ def main():
             run(pip + ["download"] + index_args + ["--no-deps", "-d", wh] + torch_pkgs)
         run(pip + ["download"] + index_args + ["-d", wh] + rest)
         run(pip + ["download"] + index_args + ["-d", wh] + TORCH_RUNTIME_DEPS)
+        if mm_pkgs:
+            if use_cpu:
+                run(pip + ["download", "-i", args.torch_index, "--no-deps", "-d", wh] + mm_pkgs)
+            else:
+                run(pip + ["download"] + index_args + ["--no-deps", "-d", wh] + mm_pkgs)
         # python3.12 的 venv 不再自带 setuptools，而 torch 的 METADATA 要求 setuptools<82，
         # 离线安装必须把它也缓存进来
         run(pip + ["download"] + index_args + ["--no-deps", "-d", wh, "setuptools<82"])
@@ -319,11 +353,15 @@ def main():
     #    (is_torch_npu_available -> import torch_npu)，而 torch_npu 需要 CANN 动态库
     #    (libhccl.so)。所以验证必须 source CANN set_env.sh，否则会报“装完就失败”。
     cann_env = args.cann_env or detect_cann_env()
+    imports = "import torch,torch_npu,transformers"
+    fields = "'torch',torch.__version__,'torch_npu',torch_npu.__version__,'transformers',transformers.__version__"
+    if mm_pkgs:  # 额外验证 torchvision/torchaudio（CPT 模板默认 import）
+        imports += ",torchvision,torchaudio"
+        fields += ",'torchvision',torchvision.__version__,'torchaudio',torchaudio.__version__"
     code = (
         "import os;os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD']='0';"
-        "import torch,torch_npu,transformers,peft;"
-        "print('torch',torch.__version__,'torch_npu',torch_npu.__version__,"
-        "'transformers',transformers.__version__,'peft',peft.__version__)"
+        + imports + ";"
+        + "print(" + fields + ")"
     )
     t0 = time.time()
     if cann_env:

@@ -1233,7 +1233,9 @@ release-validated matrix`。
    （`-i https://download.pytorch.org/whl/cpu --no-deps`；2.10/2.11/2.12 均有 cp312 aarch64），
    `torch_npu` 仍从 fast mirror 装；`+cpu` 不影响 NPU（#40/#43）；
 3. `peft`/`accelerate` 也 `--no-deps`（否则会顺带解析 torch 依赖把 nvidia 拉回来），
-   再补 `filelock typing-extensions "setuptools<82" sympy networkx jinja2 fsspec`；
+   再补 `filelock typing-extensions "setuptools<82" sympy networkx jinja2 fsspec numpy pillow`；
+   **CPT 模板默认 `import torchaudio/torchvision`**，还需装 ABI 匹配的
+   `torchvision==0.26.0 torchaudio==2.11.0`（torch 2.11，见 #43；同样 `--no-deps`）；
 4. `--save-wheels` 落 wheelhouse，后续 `--offline` 秒装。
 实测 31 min → 冷装 3.7 min / 离线 1.6 min；venv 1.4 GB（原 5.0 GB、零 nvidia 包）。
 详见 references/fast-env-setup.md。
