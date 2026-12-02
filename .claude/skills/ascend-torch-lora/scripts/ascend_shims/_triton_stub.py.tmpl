@@ -1,0 +1,66 @@
+# AscendC GDN shim template — copy to ascend_shims/ and add its parent to PYTHONPATH
+import types, functools
+import torch
+
+m = types.ModuleType("fla_npu.ops.triton")
+
+
+def input_guard(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        args = tuple(a.contiguous() if isinstance(a, torch.Tensor) else a for a in args)
+        kwargs = {k: (v.contiguous() if isinstance(v, torch.Tensor) else v) for k, v in kwargs.items()}
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def autocast_custom_fwd(fn):
+    return fn
+
+
+def autocast_custom_bwd(fn):
+    return fn
+
+
+def l2norm_fwd(x, eps=1e-6, output_dtype=None):
+    shp = x.shape
+    xf = x.reshape(-1, shp[-1]).float()
+    rstd = torch.rsqrt((xf * xf).sum(-1, keepdim=True) + eps)
+    y = xf * rstd
+    y = y.to(output_dtype if output_dtype is not None else x.dtype)
+    return y.view(shp), rstd.squeeze(-1).view(shp[:-1])
+
+
+def l2norm_bwd(y, rstd, dy, eps=1e-6):
+    shp = y.shape
+    yf = y.reshape(-1, shp[-1]).float()
+    dyf = dy.reshape(-1, shp[-1]).float()
+    r = rstd.reshape(-1, 1).float()
+    dx = dyf * r - (dyf * yf).sum(-1, keepdim=True) * yf * r
+    return dx.view(shp)
+
+
+def chunk_local_cumsum(g, chunk_size=64, reverse=False, cu_seqlens=None,
+                       chunk_indices_out=None, head_first=False, output_dtype=None):
+    raise NotImplementedError("torch chunk_local_cumsum fallback not implemented (AscendC path expected)")
+
+
+def chunk_scaled_dot_kkt_fwd(k, g, beta, cu_seqlens=None, chunk_indices=None,
+                             chunk_size=64, output_dtype=torch.float32):
+    raise NotImplementedError("torch kkt fallback not implemented (AscendC path expected)")
+
+
+def solve_tril_npu(A, cu_seqlens=None, chunk_indices_out=None, output_dtype=torch.float):
+    raise NotImplementedError("torch solve_tril fallback not implemented (AscendC path expected)")
+
+
+m.input_guard = input_guard
+m.autocast_custom_fwd = autocast_custom_fwd
+m.autocast_custom_bwd = autocast_custom_bwd
+m.l2norm_fwd = l2norm_fwd
+m.l2norm_bwd = l2norm_bwd
+m.chunk_local_cumsum = chunk_local_cumsum
+m.chunk_scaled_dot_kkt_fwd = chunk_scaled_dot_kkt_fwd
+m.solve_tril_npu = solve_tril_npu
+m.solve_tril = solve_tril_npu
+m.l2norm = lambda x, eps=1e-6: l2norm_fwd(x, eps)[0]

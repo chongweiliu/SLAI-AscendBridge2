@@ -1,0 +1,107 @@
+# AscendC GDN shim template — copy to ascend_shims/ and add its parent to PYTHONPATH
+"""AscendC GDN autograd wrapper.
+
+关键：composite forward 返回的 `A` / `g_cumsum` 与当前 wheel 的 stage-wise
+backward 算子配套；用 stage-wise forward 的 A 会导致反向数值错误/161001。
+"""
+import torch
+
+from fla_npu.ops import ascendc
+from ._gdn_ascendc import flash_chunk_gated_delta_rule_bwd
+import _triton_stub as _stub
+
+
+def _torch_reference(query, key, value, g, beta, chunk_size, initial_state,
+                     output_final_state, use_qk_l2norm_in_kernel, cu_seqlens):
+    """非 [K=128,V=128/256] 等不支持的形状，退回 transformers 参考实现。"""
+    import transformers.models.qwen3_5.modeling_qwen3_5 as M
+    fn = getattr(M.torch_chunk_gated_delta_rule, "__wrapped__", None)
+    if fn is None:
+        raise RuntimeError(
+            "AscendC GDN shim: unsupported shape and no torch reference available "
+            f"(K={query.shape[-1]}, V={value.shape[-1]})"
+        )
+    return fn(query, key, value, g=g, beta=beta, chunk_size=chunk_size,
+              initial_state=initial_state, output_final_state=output_final_state,
+              use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, cu_seqlens=cu_seqlens)
+
+
+class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, query, key, value, g, beta, scale, initial_state,
+                output_final_state, use_qk_l2norm_in_kernel, cu_seqlens, chunk_size):
+        # transformers 用 [B,T,H,D]；AscendC composite 用 [B,H,T,D]
+        q = query.transpose(1, 2).contiguous()
+        k = key.transpose(1, 2).contiguous()
+        v = value.transpose(1, 2).contiguous()
+        if use_qk_l2norm_in_kernel:
+            q, q_rstd = _stub.l2norm_fwd(q)
+            k, k_rstd = _stub.l2norm_fwd(k)
+        else:
+            q_rstd = k_rstd = None
+        # GVA：value heads 可能多于 key heads
+        if v.shape[1] != q.shape[1]:
+            rep = v.shape[1] // q.shape[1]
+            q = q.repeat_interleave(rep, dim=1)
+            k = k.repeat_interleave(rep, dim=1)
+        cs = 64 if chunk_size not in (64, 128) else chunk_size
+        o, final_state, g_cumsum, A = ascendc.chunk_gated_delta_rule_fwd(
+            q, k, v, g, beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            chunk_size=cs,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+        )
+        ctx.save_for_backward(q, k, v, g_cumsum, beta, A)
+        ctx.scale = scale
+        ctx.chunk_size = cs
+        ctx.initial_state = initial_state
+        ctx.use_qk_l2norm = use_qk_l2norm_in_kernel
+        ctx.q_rstd = q_rstd
+        ctx.k_rstd = k_rstd
+        ctx.cu_seqlens = cu_seqlens
+        return o.transpose(1, 2).contiguous(), final_state
+
+    @staticmethod
+    def backward(ctx, do, dht):
+        q, k, v, g, beta, A = ctx.saved_tensors
+        dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
+            q, k, v, g, beta, A,
+            ctx.scale, ctx.initial_state, do, dht,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_size=ctx.chunk_size,
+            use_composite_core=False,
+        )
+        if ctx.use_qk_l2norm:
+            dq = _stub.l2norm_bwd(q, ctx.q_rstd, dq)
+            dk = _stub.l2norm_bwd(k, ctx.k_rstd, dk)
+        return (
+            dq.transpose(1, 2).contiguous(),
+            dk.transpose(1, 2).contiguous(),
+            dv.transpose(1, 2).contiguous(),
+            dg,
+            db,
+            None,          # scale
+            dh0,           # initial_state
+            None,          # output_final_state
+            None,          # use_qk_l2norm
+            None,          # cu_seqlens
+            None,          # chunk_size
+        )
+
+
+def chunk_gated_delta_rule(
+    query, key, value, g, beta, chunk_size=64, initial_state=None,
+    output_final_state=False, use_qk_l2norm_in_kernel=False, cu_seqlens=None, **kwargs,
+):
+    # 当前 wheel 的 composite 前向只支持 K=128、V=128/256
+    if query.shape[-1] != 128 or value.shape[-1] not in (128, 256):
+        return _torch_reference(query, key, value, g, beta, chunk_size,
+                                initial_state, output_final_state,
+                                use_qk_l2norm_in_kernel, cu_seqlens)
+    scale = query.shape[-1] ** -0.5
+    return ChunkGatedDeltaRuleFunction.apply(
+        query, key, value, g, beta, scale, initial_state,
+        output_final_state, use_qk_l2norm_in_kernel, cu_seqlens, chunk_size,
+    )

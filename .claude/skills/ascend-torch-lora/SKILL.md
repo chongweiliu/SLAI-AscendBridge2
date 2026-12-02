@@ -1,6 +1,6 @@
 ---
 name: ascend-torch-lora
-description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTorch + torch_npu + peft 对任意 HuggingFace CausalLM（含多模态模型的文本头，如 Qwen3/3.5、Qwen2、Llama、GLM、Mistral 等）做 LoRA 监督微调（SFT / instruction tuning）的端到端技能。用户只需给出【模型权重路径】+【对话/指令数据集路径】即可启动：自动探测环境/依赖、数据自动转 chat 格式并对 assistant 轮做 loss 掩掩、自动发现 LoRA 目标模块、**自动选路（route_select：按模型大小+空闲卡自动决策单卡/FSDP2 数据并行/device_map 流水线，超参按模型尺寸/步数自动择优，精度优先性能自动最优）**、bf16 autocast + grad-ckpt + cosine 调度、**MoE 模型训练提速（MOE_IMPL=dense/gmm 数学等价补丁，短序列 -34% 步时 / 长序列 3-8×）**、报"昇腾不支持某算子"前的三步算子发现法（本机 CANN/torch_npu 接口 → gitcode.com/cann/AscendC 包 → 文档案例），**transformers 5.x 库级 kernel（fla/causal_conv1d/mamba-ssm）优先接昇腾 AscendC（fla_npu 等）并用包名 shim 接入，最后才接受 fallback**、默认产出 loss 曲线图+公网可访问直链（catbox.moe/0x0.st/uguu.se 顺序尝试，外网全不通则降级表格）、概要总结、base vs LoRA 验证对比（ROUGE-L/字符重叠/生成长度）。只要用户要在昇腾上"LoRA 微调/SFT/指令微调/对话微调"某模型（含 MoE 模型如 Qwen3.6-A3B/DeepSeek 系），或提到 NPU + LoRA + 对话数据 + loss 曲线 + 验证，或 MoE 训练慢要提速，就应使用本技能——即使用户没明说"skill"。本技能基于 PyTorch + torch_npu + peft（不是 CUDA/deepspeed/unsloth）。非 CausalLM 模型（BERT 类 encoder/双塔嵌入/重排器/seq2seq 翻译/token 分类/MLM 掩码重建/MAE 视觉）的七范式 LoRA 亦支持（embed/seq2seq/rerank/cls/ner/mlm/mim，lora_train_task.py.tmpl，见 non-causal-lm-paradigms.md）。多模态与生成式模型（VLM 图像描述/视觉指令 SFT、文生图扩散模型 UNet LoRA、视频生成 DiT LoRA）的三范式亦支持（vlm/diffusion/video，lora_train_multimodal.py.tmpl，见 multimodal-paradigms.md）。视觉时序与语音音频模型（图像分类/目标检测 DETR/文档版面 NER/单目深度估计/时序预测/ASR 语音识别/音频分类/TTS 语音合成）的八范式亦支持（img_cls/det/layout_ner/depth/forecast/asr/audio_cls/tts，lora_train_vision_ts.py.tmpl 与 lora_train_speech.py.tmpl，见 vision-ts-paradigms.md 与 speech-audio-paradigms.md，含 head-only 基线协议）。与 [[ascend-torch-cpt]]（继续预训练，喂原始语料）区分：本技能是 SFT，喂的是 chat/指令对话数据并只对 assistant 回复算 loss。
+description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTorch + torch_npu + peft 对任意 HuggingFace CausalLM（含多模态模型的文本头，如 Qwen3/3.5、Qwen2、Llama、GLM、Mistral 等）做 LoRA 监督微调（SFT / instruction tuning）的端到端技能。用户只需给出【模型权重路径】+【对话/指令数据集路径】即可启动：自动探测环境/依赖、数据自动转 chat 格式并对 assistant 轮做 loss 掩掩、自动发现 LoRA 目标模块、**自动选路（route_select：按模型大小+空闲卡自动决策单卡/FSDP2 数据并行/device_map 流水线，超参按模型尺寸/步数自动择优，精度优先性能自动最优）**、bf16 autocast + grad-ckpt + cosine 调度、**MoE 模型训练提速（MOE_IMPL=dense/gmm 数学等价补丁，短序列 -34% 步时 / 长序列 3-8×）**、报"昇腾不支持某算子"前的三步算子发现法（本机 CANN/torch_npu 接口 → gitcode.com/cann/AscendC 包 → 文档案例），**transformers 5.x 库级 kernel（fla/causal_conv1d/mamba-ssm）优先接昇腾 AscendC（fla_npu 等）并用包名 shim 接入，最后才接受 fallback；含 Qwen3.5 GDN 的 composite forward + stage-wise backward 训练 shim（实测 1.90s/step）**、默认产出 loss 曲线图+公网可访问直链（catbox.moe/0x0.st/uguu.se 顺序尝试，外网全不通则降级表格）、概要总结、base vs LoRA 验证对比（ROUGE-L/字符重叠/生成长度）。只要用户要在昇腾上"LoRA 微调/SFT/指令微调/对话微调"某模型（含 MoE 模型如 Qwen3.6-A3B/DeepSeek 系），或提到 NPU + LoRA + 对话数据 + loss 曲线 + 验证，或 MoE 训练慢要提速，就应使用本技能——即使用户没明说"skill"。本技能基于 PyTorch + torch_npu + peft（不是 CUDA/deepspeed/unsloth）。非 CausalLM 模型（BERT 类 encoder/双塔嵌入/重排器/seq2seq 翻译/token 分类/MLM 掩码重建/MAE 视觉）的七范式 LoRA 亦支持（embed/seq2seq/rerank/cls/ner/mlm/mim，lora_train_task.py.tmpl，见 non-causal-lm-paradigms.md）。多模态与生成式模型（VLM 图像描述/视觉指令 SFT、文生图扩散模型 UNet LoRA、视频生成 DiT LoRA）的三范式亦支持（vlm/diffusion/video，lora_train_multimodal.py.tmpl，见 multimodal-paradigms.md）。视觉时序与语音音频模型（图像分类/目标检测 DETR/文档版面 NER/单目深度估计/时序预测/ASR 语音识别/音频分类/TTS 语音合成）的八范式亦支持（img_cls/det/layout_ner/depth/forecast/asr/audio_cls/tts，lora_train_vision_ts.py.tmpl 与 lora_train_speech.py.tmpl，见 vision-ts-paradigms.md 与 speech-audio-paradigms.md，含 head-only 基线协议）。与 [[ascend-torch-cpt]]（继续预训练，喂原始语料）区分：本技能是 SFT，喂的是 chat/指令对话数据并只对 assistant 回复算 loss。
 ---
 
 # Ascend NPU LoRA 监督微调（SFT）技能
@@ -129,6 +129,14 @@ python scripts/check_ascend_kernels.py \
 > 不可用于训练。该组合下改用安全提速：`BATCH_SIZE=4 + GRAD_ACCUM=2`（有效 batch 不变）
 > `+ GDN_CHUNK_SIZE=32`，30 步 825.3s→170.8s（4.83×），loss/验证基本不变（pitfalls #71）。
 > 任何 AscendC 路径启用前都必须用 `scripts/test_ascend_gdn.py.tmpl` 复验反向 cosine。
+>
+> **2026-12-02 已跑通（同 wheel）**：关键是**用 composite forward 的 `A`/`g_cumsum`
+> 驱动 stage-wise backward**（用 stage-wise forward 的 A 会导致反向 cos≈0/161001）。
+> shim 数值门：前向 0.999956，反向 dq/dk/dv/dbeta/dg 均 ≥0.99994；30 步 **56.9s
+> （1.90s/step）**，对优化 fallback **3.0×**、对最初 **14.5×**。模板在
+> `scripts/ascend_shims/`，完整说明见 `references/gdn-ascend-shim.md`。
+> 质量门：同一 2 条 held-out 的 LoRA ROUGE-L **0.3903**（fallback 0.3838–0.3971，
+> 差异 <0.01）；bf16 vs fp32 的 CE 差约 +0.084 未造成可观测质量退化。
 
 ### 5. 绘制 loss 曲线（`plot_loss.py.tmpl`）
 - matplotlib 画 loss + smoothed + LR 双轴。
@@ -165,7 +173,7 @@ python scripts/check_ascend_kernels.py \
 14. **新头范式五纪律**（img_cls/det/layout_ner/audio_cls，见 references/vision-ts-paradigms.md）：① 任务头新初始化时 base 侧=**head-only 基线**（冻结骨干只训头，与 LoRA run 同 HEAD_SEED/步数/lr），对比回答"LoRA 是否优于线性探针"；② `get_peft_model` 会冻结模型内新头——包装后**重新 requires_grad=True + trainable 按 id 去重**，且模型内头 **`.float()`**（NpuFusedAdamW 拒纯 bf16 参数组）（#45）；③ 头重初始化**只动 Linear 绝不动 LayerNorm**（清零 layernorm 会特征湮灭→CE 恒 ln(类别数)）（#46）；④ LoRA 候选名防**撞任务头**（'dense' vs classifier.dense→head.pt 键名 base_layer.*→strict=False 静默不加载假退化），strict=False 加载后必须校验命中数>0（#47）；⑤ 进 sweep 前先跑**单批过拟合测试**（1 批×20-30 步@lr1e-3 loss 应显著下降）；sweep 判据被实现 bug 污染时确认复验或作废重跑（#50）。
 
 15. **库级 kernel 默认走 Ascend，fallback 是最后手段。** 训练日志出现 "falling back to its reference PyTorch implementation" 时，按"torch_npu 原生 → AscendC 包/gitcode → 参考桥接 → 才 fallback"顺序处理（见 references/npu-op-discovery.md 与 references/ascend-kernel-integration.md）。包名兼容层（`fla`/`causal_conv1d`）是 transformers 5.x 的关键；接入后必须过前向/反向/conv/首步 loss 四道数值门。禁止静默接受 fallback，禁止把"包不存在"当成"NPU 不支持"。
-16. **fallback 确认后先做单步剖析，再决定优化路径。** 用 `scripts/bench_step.py.tmpl` 测 forward/backward/GDN 占比；若增大 micro-batch 时步时几乎不变，说明瓶颈是 eager 小算子调度而非算力，优先在 `BATCH_SIZE×GRAD_ACCUM` 不变的前提下增大 micro-batch（短序列常见 4~8），并可用 `GDN_CHUNK_SIZE=32` 缩短参考实现循环。不要为追 AscendC 而使用未过反向数值门的路径（前向 cos≥0.999 且反向 cos≥0.99 才可训练）。
+16. **fallback 确认后先做单步剖析，再决定优化路径。** 用 `scripts/bench_step.py.tmpl` 测 forward/backward/GDN 占比；若增大 micro-batch 时步时几乎不变，说明瓶颈是 eager 小算子调度而非算力，优先在 `BATCH_SIZE×GRAD_ACCUM` 不变的前提下增大 micro-batch（短序列常见 4~8），并可用 `GDN_CHUNK_SIZE=32` 缩短参考实现循环。不要为追 AscendC 而使用未过反向数值门的路径（前向 cos≥0.999 且反向 cos≥0.99 才可训练）。Qwen3.5 GDN 的正确 AscendC 训练路径是 **composite forward 的 `A`/`g_cumsum` + stage-wise backward**（见 `references/gdn-ascend-shim.md`），模板在 `scripts/ascend_shims/`；启用后仍需用验证集质量门确认 bf16 vs fp32 的 CE 差（实测约 +0.084）。
 
 ## 通用性矩阵（适用范围）
 
@@ -174,7 +182,7 @@ python scripts/check_ascend_kernels.py \
 | HF CausalLM 纯文本（Qwen2/3/3.5、Llama-2/3、GLM、Mistral、DeepSeek、Yi 等） | ✅ 完整验证 | 0.8B（单卡）~27B（FSDP2 8-die）两端实测 |
 | 多模态模型文本头（Qwen3.5-VL / Qwen2-VL 系） | ✅ 验证 | `AutoModelForCausalLM` 加载即文本头，纯文本 SFT 无需图像（pitfalls #10） |
 | 混合注意力（gated delta / linear attention） | ✅ 验证 | LoRA 目标自动发现含 in_proj_* 系列 |
-| 混合线性注意力/GDN 库级 kernel（Qwen3.5，fla/causal_conv1d） | ✅ 实测（2026-12-01，910B3） | `flash-linear-attention-npu-a2==26.9.0` + `ascend_shims/`；训练 1.44×、显存 -24%；前向 cosine 0.99998、反向梯度≈1.0；30 步验证质量略低于 fallback，详见 references/ascend-kernel-integration.md。⚠️ 2026-12-02 同 wheel + transformers 5.16.1 复测 stage-wise 反向**未过门**，启用前必须用 `scripts/test_ascend_gdn.py.tmpl` 复验（pitfalls #71）；该组合的安全提速是 micro-batch+chunk32 |
+| 混合线性注意力/GDN 库级 kernel（Qwen3.5，fla/causal_conv1d） | ✅ 实测（2026-12-01/02，910B3） | `flash-linear-attention-npu-a2==26.9.0`；**正确训练路径 = composite forward 的 A/g_cumsum + stage-wise backward**（`scripts/ascend_shims/`，见 references/gdn-ascend-shim.md）：前向 0.999956、反向 ≥0.99994，30 步 **1.90s/step**（对优化 fallback 3.0×、对最初 14.5×）。⚠️ 直接用 stage-wise forward 的 A 反向会 cos≈0/161001（pitfalls #72）；bf16 vs fp32 CE 差约 +0.084；质量门 held-out ROUGE-L **0.3903**（fallback 0.384–0.397，差 <0.01） |
 | MoE 模型 | ✅ 实测（Qwen3.6-35B-A3B, 14卡FSDP2；OLMoE-1B-7B-0924 单卡） | 跑通且 loss 正常；**限制**：融合路由专家非 nn.Linear 挂不上 LoRA，仅注意力+共享专家被适配（21.2M 参数），见 pitfalls #21；**训练提速**：`MOE_IMPL=dense/gmm` 数学等价补丁（-34% 步时 / 长序列 3-8×），见 moe-optimization.md；OLMoE 实测 CE -20.9%/ROUGE +0.013（#30） |
 | 无原生 chat template 的模型（OLMoE-0924 等） | ✅ 实测 | 训练/验证一致注入 User/Assistant 模板 + ASSISTANT_START/END env（#30，模板已内置注入） |
 | 原始语料任务化（维基/文章/代码/偏好对 → SFT） | ✅ 实测（4 数据集） | `corpus_to_sft.py.tmpl` 4 种范式 + 无间隙切分自检 + 30%/held-out 协议，见 raw-corpus-to-sft.md（#26） |
@@ -211,13 +219,16 @@ python scripts/check_ascend_kernels.py \
 - `scripts/validate.py.tmpl` — base vs LoRA teacher-forced 多轮验证（预切分文件全量用/思考块剥离/VAL_EOS_ID/OUT_JSON 可覆盖/无模板注入）
 - `scripts/val_ce_big.py.tmpl` — 大模型(35B+) base vs LoRA held-out CE 双证据（device_map 多卡 + MAX_MEMORY 强制切分；开放式续写终判主证据，协议见 references/eval-metrics.md，35B/80B 实测）
 - `scripts/run_env.sh.tmpl` — 环境变量与 CANN source
+- `scripts/run_train_shim.sh.tmpl` — AscendC GDN shim 一键启动（复制 `scripts/ascend_shims/`、设置 `PYTHONPATH`、B=4/GA=2、`GDN_CHUNK_SIZE=0`）
 - `scripts/check_ascend_kernels.py.tmpl` — 库级 kernel readiness gate：检查 transformers 实际解析到 `fla`/`causal_conv1d`/`mamba-ssm` 等外部实现还是 torch fallback；可 `--list-npu-ops` 盘点本机 `torch.ops.npu` 候选
 - `scripts/bench_step.py.tmpl` — 单步性能剖析：forward/backward/GDN 累计占比、batch/chunk 对比；fallback 确认后先用它判断瓶颈（eager 调度 vs 算力）再决定 micro-batch 调优
 - `scripts/test_ascend_gdn.py.tmpl` — AscendC GDN shim 数值门（前向 cosine + 反向 dq/dk/dv/dbeta/dg cosine）；反向未过门不得用于训练
-- `references/pitfalls.md` — 踩坑全集（71 条，避免重复浪费时间；#63-#71 为库级 AscendC 算子接入与 fallback 性能调优）
+- `references/pitfalls.md` — 踩坑全集（72 条，避免重复浪费时间；#63-#72 为库级 AscendC 算子接入、fallback 性能调优与 GDN 训练 shim）
 - `references/moe-optimization.md` — MoE 训练提速双路线（dense/gmm 补丁代码、选型表、等价性验证协议、已试错清单）
 - `references/npu-op-discovery.md` — 三步算子发现法（本机 CANN 接口盘点 → gitcode.com/cann 搜索 → 文档案例落地；报"不支持"前的强制排查流程）
 - `references/ascend-kernel-integration.md` — 库级 kernel（fla/causal_conv1d/mamba-ssm）昇腾优先接入全流程：torch_npu 盘点 → AscendC 包/gitcode → 包名兼容层/shims → 数值门 → 训练/验证对比；含 Qwen3.5 实测基线、可复用 shim 骨架，以及 2026-12-02 复测“前向过、反向未过门”的 caveat 与安全 fallback 提速方案
+- `references/gdn-ascend-shim.md` — Qwen3.5 GDN 的 AscendC 训练 shim 完整配方：**composite forward 的 A/g_cumsum 驱动 stage-wise backward**、数值门（前向 0.999956 / 反向 ≥0.99994）、30 步 1.90s/step、bf16 vs fp32 CE 差 +0.084 的处理与限制
+- `scripts/ascend_shims/` — 可复用 shim 模板（`fla/` 包名兼容层、`_gdn_autograd`、`_gdn_ascendc`、`causal_conv1d`、`_triton_stub`）；复制到工作区 `ascend_shims/` 并加入 `PYTHONPATH` 即启用
 - `references/label-masking.md` — loss 掩掩三种方法 + 自检
 - `references/hyperparam-selection.md` — LoRA 超参自动选择规则（LR 按模型尺寸/warmup=10%步数/有效batch≈8/显存估算公式）+ sweep 择优协议与 4 模型实测数据
 - `references/eval-metrics.md` — ROUGE-L/字符重叠/长度 三指标意义与选择

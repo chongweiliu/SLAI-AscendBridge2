@@ -1,0 +1,79 @@
+# AscendC GDN shim template — copy to ascend_shims/ and add its parent to PYTHONPATH
+"""`fla` 包名兼容层：把 transformers 5.x 的 GDN 调用接到 fla_npu AscendC 算子。
+
+transformers 的 `use_kernel_func_from_hub_with_fallback` 按包名 `fla` 解析
+`chunk_gated_delta_rule` / `fused_recurrent_gated_delta_rule`。
+- chunk：composite forward + stage-wise backward（当前 wheel 配套路径）
+- recurrent：训练 prefill 不使用，保留纯 torch 等价实现
+"""
+import sys
+
+import torch
+import fla_npu  # noqa: F401
+import fla_npu.ops  # noqa: F401
+
+# 当前 wheel 不含 triton，先把 pure-torch stub 注入 fla_npu.ops.triton
+import _triton_stub as _stub
+
+sys.modules["fla_npu.ops.triton"] = _stub.m
+setattr(fla_npu.ops, "triton", _stub.m)
+
+from ._gdn_autograd import chunk_gated_delta_rule  # noqa: E402
+
+
+def _repeat_heads(x: torch.Tensor, target_heads: int) -> torch.Tensor:
+    if x.shape[1] == target_heads:
+        return x
+    if target_heads % x.shape[1] != 0:
+        raise ValueError(f"cannot repeat heads {x.shape[1]} -> {target_heads}")
+    return x.repeat_interleave(target_heads // x.shape[1], dim=1)
+
+
+def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
+
+def fused_recurrent_gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+    **kwargs,
+):
+    """decode(seq_len=1) 兜底：纯 torch 等价实现；训练 prefill 不走此路径。"""
+    dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = _l2norm(query)
+        key = _l2norm(key)
+    q = query.transpose(1, 2).float()
+    k = key.transpose(1, 2).float()
+    v = value.transpose(1, 2).float()
+    g = g.float()
+    beta = beta.float()
+    if q.shape[1] != v.shape[1]:
+        q = _repeat_heads(q, v.shape[1])
+        k = _repeat_heads(k, v.shape[1])
+    scale = scale if scale is not None else q.shape[-1] ** -0.5
+    q = q * scale
+    b, h, t, kd = k.shape
+    vd = v.shape[-1]
+    state = (torch.zeros(b, h, kd, vd, dtype=torch.float32, device=v.device)
+             if initial_state is None else initial_state.float())
+    out = torch.zeros(b, h, t, vd, dtype=torch.float32, device=v.device)
+    for i in range(t):
+        q_t, k_t, v_t = q[:, :, i], k[:, :, i], v[:, :, i]
+        g_t = g[:, i].exp().unsqueeze(-1).unsqueeze(-1)
+        beta_t = beta[:, i].unsqueeze(-1)
+        state = state * g_t
+        kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)
+        delta = (v_t - kv_mem) * beta_t
+        state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+        out[:, :, i] = (state * q_t.unsqueeze(-1)).sum(dim=-2)
+    out = out.transpose(1, 2).contiguous().to(dtype)
+    return out, (state if output_final_state else None)

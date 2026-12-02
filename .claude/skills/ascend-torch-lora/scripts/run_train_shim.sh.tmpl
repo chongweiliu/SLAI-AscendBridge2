@@ -1,0 +1,42 @@
+#!/bin/bash
+# AscendC GDN shim 训练启动模板（Qwen3.5 混合线性注意力）
+# 前置：把 skill 的 scripts/ascend_shims/ 复制到工作区并去掉 .tmpl 后缀
+#   cp -r <skill>/scripts/ascend_shims "$WS/ascend_shims"
+#   find "$WS/ascend_shims" -name '*.tmpl' -exec sh -c 'mv "$1" "${1%.tmpl}"' _ {} \;
+# 实测：Qwen3.5-0.8B B=4/GA=2，1.90s/step（对 fallback 5.69s/step 约 3.0x）
+set -euo pipefail
+cd "$(dirname "$0")"
+
+source /data/cann9/Ascend/cann/set_env.sh >/dev/null 2>&1 || true
+
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+export TASK_QUEUE_ENABLE=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export TOKENIZERS_PARALLELISM=false
+export HF_ENDPOINT=https://hf-mirror.com
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
+
+WS_DIR="$(pwd)"
+export WS_DIR
+export PYTHONPATH="$WS_DIR/ascend_shims:${PYTHONPATH:-}"
+
+export MODEL_DIR="${MODEL_DIR:-/path/to/Qwen3.5-0.8B}"
+export DATA_FILE="${DATA_FILE:-$WS_DIR/outputs/train.jsonl}"
+export OUT_DIR="${OUT_DIR:-$WS_DIR/outputs}"
+export NUM_STEPS="${1:-30}"
+export BATCH_SIZE="${BATCH_SIZE:-4}"
+export GRAD_ACCUM="${GRAD_ACCUM:-2}"
+export MAX_LEN="${MAX_LEN:-2048}"
+export LR="${LR:-0.0002}"
+export WARMUP="${WARMUP:-10}"
+export LORA_R="${LORA_R:-16}"
+export LORA_ALPHA="${LORA_ALPHA:-32}"
+export LORA_DROPOUT="${LORA_DROPOUT:-0.05}"
+export SEED="${SEED:-42}"
+export GDN_CHUNK_SIZE=0   # shim 内部固定 composite chunk_size=64
+
+mkdir -p "$OUT_DIR"
+rm -f "$OUT_DIR/loss.jsonl" "$OUT_DIR/loss_raw.json"
+
+echo "[run-shim] steps=$NUM_STEPS bs=$BATCH_SIZE ga=$GRAD_ACCUM PYTHONPATH=$PYTHONPATH"
+exec .venv/bin/python scripts/lora_train.py

@@ -708,3 +708,31 @@ release-validated matrix`。
   `scripts/bench_step.py.tmpl` 可做单步 forward/backward/GDN 占比剖析。
 **注意**：增大 micro-batch 时保持 `BATCH_SIZE × GRAD_ACCUM` 不变；batch=4 在 0.8B 上峰值显存
 约 18.8GB，更大模型按显存调整。不要用"未过反向门"的 AscendC 路径换速度。
+
+## #72 Qwen3.5 GDN AscendC shim：必须用 composite forward 的 A/g_cumsum 驱动 stage-wise backward（2026-12-02，Qwen3.5-0.8B/910B3）
+
+**症状**：`fla_npu 26.9.0` 无 combined GDN backward，只能用 stage-wise 反向。但用
+**stage-wise 前向**产出的 `A` 做反向时，`dq/dk/dv` cosine≈0（范数接近、方向错误），
+或在 `aclnnChunkBwdDvLocal` 报 `aclnnStatus=161001`。
+**根因**：当前 wheel 的 stage-wise 前向与反向算子对 `A` 的布局/语义不配套；composite
+forward（`ascendc.chunk_gated_delta_rule_fwd`）返回的 `A [B,Hv,T,chunk]`（bf16）与
+`g_cumsum [B,T,Hv]`（fp32）才是反向算子期望的输入。
+**解决**：
+1. 前向用 composite：`o, final_state, g_cumsum, A = chunk_gated_delta_rule_fwd(...)`；
+2. 反向用 stage-wise：`flash_chunk_gated_delta_rule_bwd(..., g_cumsum, beta, A, ..., use_composite_core=False)`；
+3. 分进程做数值门（避免参考实现与 AscendC 同进程的内存/流干扰）：
+   前向 cosine **0.999956**、反向 dq **0.999951** / dk **0.999946** / dv **0.999955** /
+   dbeta **0.999985** / dg **0.999985**；
+4. shim 模板见 `scripts/ascend_shims/`，完整说明见 `references/gdn-ascend-shim.md`。
+**效果**：Qwen3.5-0.8B、B=4/GA=2、30 步 **56.9s（1.90s/step）**；对比优化 fallback
+170.8s 是 **3.0×**，对比最初 825.3s 是 **14.5×**；loss 2.238→1.045（-46%）。
+**Caveat**：
+- shim 内部 bf16、参考实现内部 fp32，固定 batch 下 CE 差约 **+0.084**（logits cos 0.985）；
+  前向/反向 cosine 虽 ≥0.9999，仍必须用验证集质量门确认后再采纳；
+- composite 仅支持 `K=128`、`V=128/256`、`chunk_size=64/128`；
+- stage-wise backward 不返回 `initial_state` 梯度（训练 prefill 的 `initial_state=None` 不受影响）；
+- `GDN_CHUNK_SIZE` 只影响 fallback，shim 内部固定 chunk=64。
+
+**质量验证**：同一 2 条 held-out（12 轮）shim LoRA ROUGE-L **0.3903** / 重叠 0.3209；
+fallback LoRA 为 0.3838–0.3971 / 0.3196–0.3212，差异 <0.01；Δ ROUGE-L +0.2148。
+bf16 vs fp32 的 CE 差（+0.084）未造成可观测质量退化，质量门通过。
