@@ -246,3 +246,33 @@ def causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs
    `BATCH_SIZE=4 + GRAD_ACCUM=2`（有效 batch 不变）+ `GDN_CHUNK_SIZE=32`；
    实测 30 步 825.3s→170.8s（**4.83×**），loss 2.156→0.996，验证 ROUGE-L 0.397→0.384。
 4. 若上游发布匹配当前 `ascendc` API 的 wheel，按本文前四节重新过门后再启用（预期再 ~1.4×）。
+
+## 2026-12-02 已跑通：composite forward + stage-wise backward
+
+上一节的 caveat 是因为**用 stage-wise forward 的 `A` 驱动 stage-wise backward**，布局不配套。
+正确路径是：**用 wheel 自带 composite forward 的 `A`/`g_cumsum` 驱动 stage-wise backward**。
+
+```python
+o, final_state, g_cumsum, A = ascendc.chunk_gated_delta_rule_fwd(
+    q, k, v, g, beta, initial_state=initial_state,
+    output_final_state=output_final_state, chunk_size=64,
+    cu_seqlens=cu_seqlens, scale=scale)
+dq, dk, dv, db, dg, dh0 = flash_chunk_gated_delta_rule_bwd(
+    q, k, v, g_cumsum, beta, A, scale, initial_state, do, dht,
+    cu_seqlens=cu_seqlens, chunk_size=64, use_composite_core=False)
+```
+
+| 数值门 | 结果 | 判定 |
+|---|---:|---|
+| 前向 cosine | 0.999956 | ✅ |
+| 反向 dq / dk / dv | 0.999951 / 0.999946 / 0.999955 | ✅ |
+| 反向 dbeta / dg | 0.999985 / 0.999985 | ✅ |
+
+性能（Qwen3.5-0.8B，B=4/GA=2，30 步）：**56.9s（1.90s/step）**；对比优化 fallback
+170.8s 是 **3.0×**，对比最初 825.3s 是 **14.5×**。loss 2.238→1.045（-46%）。
+
+- 可直接复用的 shim：`scripts/ascend_shims/`（复制到工作区并加入 `PYTHONPATH`）。
+- 完整配方/限制/CE 差说明：`references/gdn-ascend-shim.md`。
+- 注意：bf16 vs fp32 的 CE 差约 +0.084，仍需验证集质量门；composite 仅支持
+  `K=128`、`V=128/256`、`chunk_size=64/128`；stage-wise backward 不返回
+  `initial_state` 梯度（训练 prefill 的 `initial_state=None` 不受影响）。

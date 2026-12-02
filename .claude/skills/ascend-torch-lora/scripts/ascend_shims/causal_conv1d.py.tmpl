@@ -1,0 +1,49 @@
+# AscendC GDN shim template — copy to ascend_shims/ and add its parent to PYTHONPATH
+"""`causal_conv1d` 包名兼容层。
+
+transformers 只要求该包提供 `causal_conv1d_fn` / `causal_conv1d_update`。
+conv 在 Qwen3.5 中开销远小于 GDN，这里保留与 transformers 参考实现一致的
+F.conv1d 路径（在 NPU 上执行），确保数值一致；GDN 主干由 `fla` shim 走 AscendC。
+"""
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+def causal_conv1d_fn(
+    hidden_states: torch.Tensor,
+    weight: nn.Parameter,
+    bias: nn.Parameter | None = None,
+    activation: str | None = None,
+    **kwargs,
+):
+    _, hidden_size, seq_len = hidden_states.shape
+    padding = weight.shape[-1] - 1
+    out = F.conv1d(
+        hidden_states.to(weight.dtype),
+        weight=weight.unsqueeze(1),
+        bias=bias,
+        padding=padding,
+        groups=hidden_size,
+    )[:, :, :seq_len]
+    if activation is not None:
+        out = F.silu(out) if activation in ("silu", "swish") else F.gelu(out)
+    return out.to(hidden_states.dtype)
+
+
+def causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: nn.Parameter,
+    bias: nn.Parameter | None = None,
+    activation: str | None = None,
+):
+    _, hidden_size, seq_len = hidden_states.shape
+    state_len = conv_state.shape[-1]
+    hidden_states_new = torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)
+    conv_state.copy_(hidden_states_new[:, :, -state_len:])
+    out = F.conv1d(hidden_states_new, weight.unsqueeze(1), bias, padding=0, groups=hidden_size)
+    out = out[:, :, -seq_len:]
+    if activation is not None:
+        out = F.silu(out) if activation in ("silu", "swish") else F.gelu(out)
+    return out.to(hidden_states.dtype)
