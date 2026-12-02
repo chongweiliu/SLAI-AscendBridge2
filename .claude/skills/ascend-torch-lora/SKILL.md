@@ -41,7 +41,16 @@ description: 在华为昇腾 NPU（Ascend 910/910B/910C/950 等）上，用 PyTo
 ### 1. 环境探测与搭建
 - NPU/CANN：`npu-smi info`、`source /usr/local/Ascend/cann-9.0.0/set_env.sh`（**不要用 latest，它常指向 8.3.RC1 无 FA 内核**，详见 references/pitfalls.md #1）。
 - torch/torch_npu/transformers/peft 版本：CANN 9.0.0 配 torch 2.10.0 + torch_npu 2.10.0；transformers 版本须支持目标模型的 `model_type`（如 qwen3_5 需 ≥5.16.1）。
-- 建独立 venv：`uv sync --extra ascend`，pyproject 见 `references/env-pyproject.md` 或直接复用 [[uv-env-setup]] 模板。
+- **建独立 venv（推荐 `env_setup.py`，实测冷装 3.7 min（不存 wheel ~2.7）、离线 1.6 min；不要直接用官方 PyPI 裸装）**：
+  ```bash
+  python scripts/env_setup.py --venv .venv \
+      --torch 2.11.0 --torch-npu 2.11.0 \
+      --packages "transformers==5.16.1 peft==0.20.0 accelerate matplotlib sentencepiece protobuf decorator scipy attrs psutil" \
+      --wheelhouse ../wheelhouse --save-wheels \
+      --cann-env /data/cann9/Ascend/cann/set_env.sh   # 可选：source 后验证 torch_npu 导入
+  ```
+  三个关键点：① **镜像 Range 实测测速选最快完整源**（实测清华 TUNA 49.8 MB/s vs 官方 4.3，快 11 倍）；② **torch 优先装 PyTorch 官方 CPU wheel** `torch==2.11.0+cpu`（`download.pytorch.org/whl/cpu`，148 MB、零 nvidia 依赖，已实测与 torch_npu 2.11.0 在 NPU 上正常跑 matmul）；PyPI 的 aarch64 torch 是 CUDA build（420 MB），会强拉 ~2.8 GB `nvidia-cuda-*`，仅在无 CPU wheel 时兜底；**`peft`/`accelerate` 也必须 `--no-deps`**（它们硬依赖 torch，正常解析会把 nvidia 轮子又拉回来）；③ **wheelhouse 本地缓存**，下次 `--offline` 秒装；官方 PyPI 只做测速失败兜底。脚本会自动探测 CANN `set_env.sh`（`transformers` 5.x import 时会探测 torch_npu，未 source CANN 会报 `libhccl.so` 缺失）。实测（910B3，2026-12-02）：裸装官方源 31 min → 本脚本**冷装 3.7 min**（含首次 wheelhouse 缓存；不加 `--save-wheels` 约 2.7 min）、**离线装 1.6 min**；venv 从 5.0 GB 降到 1.4 GB。
+  也可选 `uv sync --extra ascend`（pyproject 见 `references/env-pyproject.md` / [[uv-env-setup]]）。
 - 必设环境变量：`TORCH_DEVICE_BACKEND_AUTOLOAD=0`（规避 autoload 崩，手动 import torch_npu）、`TASK_QUEUE_ENABLE=1`、`ASCEND_RT_VISIBLE_DEVICES=<空闲卡>`（由第 2 步选路器给出，不默认写死 0 号）。`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`（单卡/流水线用；**FSDP2 路线脚本会自动禁用**，它破坏 all-gather buffer 复用，pitfalls #19）。
 - 健康检查：`torch.npu.is_available()` + `torch.npu.set_device(0)` + 一次 `x@x` matmul（device_count 不算数，pitfalls #2）。
 
@@ -120,6 +129,7 @@ python scripts/check_ascend_kernels.py \
 - 上传 catbox.moe → 0x0.st → uguu.se 拿公网直链。
 
 ### 6. 验证（`validate.py.tmpl`，base vs LoRA 对比）
+- **默认只跑 1–3 条**（`N_VAL=3`）看趋势即可，控制在 ~8 min 内：生成是逐轮串行，实测（910B3）3 条/18 轮 ×2 模型 **307 s（5.1 min，含加载 5.4 min）**；8 条/46 轮 ×2 模型 813 s（13.7 min）。需要统计显著性时才显式调大 `N_VAL`；`VAL_MAX_NEW` 默认 64（回复普遍 <60 字，调大会显著拉长 base 侧耗时）。脚本在首条后打印 ETA，超预算就降 `N_VAL`。
 - 从**未参与训练**的数据中选 N 条（复现训练抽样 seed 求补集，再另取 seed 选 N）；**预切分好的验证文件**（≤N_VAL×2 条）模板自动全量使用，不会被 SAMPLE_RATIO 静默抽半（pitfalls #27）。
 - **teacher-forced 多轮**：逐 assistant 轮，用 GT 的 student/assistant 历史 + 当前 student 作上下文，`add_generation_prompt=True` 生成 teacher，与 GT 对比。
 - 指标：char-level ROUGE-L F1（LCS）、字符重叠（Jaccard multiset）、生成长度。三者互补（详见 references/eval-metrics.md）。
@@ -177,6 +187,7 @@ python scripts/check_ascend_kernels.py \
 - **推理优化（不训练，只加速推理）** → [[torch-npu-optimization]]
 
 ## 文件清单
+- `scripts/env_setup.py.tmpl` — 镜像实测测速 + `--no-deps` 快速安装 + wheelhouse 离线复用（纯标准库；实测 31 min → 冷装 3.7 min / 离线 1.6 min）
 - `scripts/route_select.py.tmpl` — 自动选路器：模型大小+空闲卡+seq/steps → 单卡/FSDP2/device_map + 显存估算 + 自动超参 + export 启动块（纯标准库，无需 torch）
 - `scripts/prepare_data.py.tmpl` — 数据抽样 + 转 chat + loss 掩掩（字符偏移法）
 - `scripts/corpus_to_sft.py.tmpl` — 原始语料（维基/文章/代码/偏好对）任务化切分器：4 种范式 + 无间隙自检 + 30%/held-out 协议（2026-09-10 四数据集实战）

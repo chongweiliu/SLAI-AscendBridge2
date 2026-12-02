@@ -663,3 +663,21 @@ release-validated matrix`。
 **根因**：wheel 的 `_guard.py` 版本矩阵未收录该组合。
 **解决**：非致命；先跑小算子数值测试（前向/反向/conv），通过即可用。若需严格验证矩阵，
 按官方要求对齐 CANN/torch_npu 版本，不要为了消警告降级已验证的 torch 2.11。
+
+## #70 官方 PyPI 裸装 + CUDA 依赖 = 30 min 白等：镜像测速 + CPU wheel + `--no-deps`（2026-12-02）
+
+**症状**：`pip install torch==2.11.0 torch_npu==2.11.0 transformers peft ...` 从官方 PyPI
+安装耗时 31 min，其中大头是 `nvidia-cudnn-cu13` / `cuda-toolkit` 等 ~2.8 GB wheel。
+**根因**：① 官方 PyPI 国内实测仅 4.3 MB/s，而完整国内镜像（清华 TUNA）达 49.8 MB/s；
+② aarch64 `torch` wheel 的 METADATA 强依赖整套 CUDA 运行时，NPU 机器装了也不用。
+**解决**：
+1. 用 `scripts/env_setup.py`（对镜像做 16 MB Range **实测测速**，不是 ping；选最快完整源，
+   官方兜底）；
+2. **torch 优先装官方 CPU wheel**：`pip install -i https://download.pytorch.org/whl/cpu
+   --no-deps torch==2.11.0+cpu`（148 MB，零 nvidia；实测与 torch_npu 2.11.0 在 910B3 上正常）。
+   ⚠️ 只给 PyPI 的 CUDA build 加 `--no-deps` 不行：`import torch` 时
+   `_preload_cuda_deps` 找不到 `libcublasLt.so` 会直接 `ValueError`；
+3. `peft`/`accelerate` 也用 `--no-deps`（否则会顺带解析 torch 依赖把 nvidia 拉回来）；
+   再补 torch 运行时小依赖 `filelock typing-extensions "setuptools<82" sympy networkx jinja2 fsspec`；
+4. `--save-wheels` 落 wheelhouse，后续 `--offline` 秒装。
+实测 31 min → 冷装 3.7 min / 离线 1.6 min。注意阿里云镜像对 `torch_npu` 可能 404（同步不全），华为云/TUNA 更稳。
