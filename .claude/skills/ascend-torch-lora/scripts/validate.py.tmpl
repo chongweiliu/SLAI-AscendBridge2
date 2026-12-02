@@ -27,14 +27,14 @@ OUT_MD = os.environ.get("OUT_MD", os.path.join(WS, "outputs", "validation_report
 # VAL_EOS_ID=151645 即 <|im_end|>；缺省用 tok.eos_token_id）（pitfalls #31）
 VAL_EOS_ID = os.environ.get("VAL_EOS_ID", "")
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", "你是一名乐于助人的助手。")
-N_VAL = int(os.environ.get("N_VAL", "10"))
+N_VAL = int(os.environ.get("N_VAL", "3"))   # 默认 1-3 条足够看趋势; 全量验证另设 N_VAL
 TRAIN_SEED = int(os.environ.get("SAMPLE_SEED", "42"))
 TRAIN_RATIO = float(os.environ.get("SAMPLE_RATIO", "0.5"))
 VAL_SEED = int(os.environ.get("VAL_SEED", "123"))
 DEV = os.environ.get("NPU_DEV", "npu:0")
 DEVICE_MAP = os.environ.get("DEVICE_MAP", "")
 MAX_MEMORY = os.environ.get("MAX_MEMORY", "")
-MAX_NEW = int(os.environ.get("VAL_MAX_NEW", "200"))
+MAX_NEW = int(os.environ.get("VAL_MAX_NEW", "64"))  # 回复普遍 <60 字; 调大可显著增加 base 侧耗时
 USER_FIELD = os.environ.get("USER_FIELD", "student")
 ASSIST_FIELD = os.environ.get("ASSIST_FIELD", "teacher")
 DIALOGUE_FIELD = os.environ.get("DIALOGUE_FIELD", "dialogue")
@@ -136,6 +136,7 @@ def build_turns(rec):
 
 def evaluate(model, tok, records, tag):
     results = []
+    t_start = time.time()
     for ri, rec in enumerate(records):
         turns = build_turns(rec)
         rec_m = []
@@ -159,6 +160,9 @@ def evaluate(model, tok, records, tag):
             rec_m.append(m); results.append(m)
         avg = sum(m["rouge_l"] for m in rec_m) / max(1, len(rec_m))
         print(f"[{tag}] rec{ri+1}/{N_VAL} turns={len(rec_m)} avg_rougeL={avg:.3f}", flush=True)
+        if ri == 0 and N_VAL > 1:  # 首条后给 ETA（生成耗时线性于条数，便于判断是否要降 N_VAL）
+            eta = (time.time() - t_start) * (N_VAL - 1) * 2  # base + lora 各一轮
+            print(f"[{tag}] ETA ~{eta/60:.1f} min for remaining records (base+lora)", flush=True)
     o = sum(m["rouge_l"] for m in results) / max(1, len(results))
     co = sum(m["char_overlap"] for m in results) / max(1, len(results))
     am = [m["answer_match"] for m in results if "answer_match" in m]

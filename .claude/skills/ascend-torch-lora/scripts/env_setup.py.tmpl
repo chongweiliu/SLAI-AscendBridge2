@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""env_setup.py.tmpl — 镜像测速 + 快速依赖安装（Ascend LoRA 工作区）
+
+为什么需要它：官方 PyPI 在国内常只有 3-5 MB/s；更糟的是 PyPI 的 aarch64 torch 是
+CUDA build（420 MB），会拖入 ~2.8 GB 的 nvidia-* 轮子（NPU 机器完全无用），而且
+只加 --no-deps 还会在 import 时因缺 libcublasLt.so 直接报错。本脚本做四件事：
+  1. 对候选镜像做 16 MB Range 实测测速（不是 ping/TTFB），选最快的完整镜像；
+  2. torch 优先装 PyTorch 官方 CPU wheel（torch==X+cpu，148 MB，零 nvidia；已实测
+     torch_npu 可正常使用）；无 CPU wheel 时才回落镜像 CUDA build；
+  3. torch_npu / peft / accelerate 视情况用 --no-deps，避免重新解析 torch 的 CUDA 依赖；
+  4. 支持本地 wheelhouse 离线复用，官方 PyPI 只做兜底。
+
+实测（2026-12-02，910B3）：
+  清华 TUNA 46-50 MB/s | 华为云 29-30 | 阿里云 1-8 | 官方 0.03-4.3
+  首轮 31 min（官方 + CUDA 轮子）→ 本脚本 ~1.5-2.5 min。
+
+用法：
+  python scripts/env_setup.py --venv .venv \
+      --torch 2.11.0 --torch-npu 2.11.0 \
+      --packages "transformers==5.16.1 peft==0.20.0 accelerate matplotlib sentencepiece protobuf decorator scipy attrs psutil" \
+      --wheelhouse ../wheelhouse --save-wheels
+
+  # 下次完全离线（有 wheelhouse）：
+  python scripts/env_setup.py --venv .venv --wheelhouse ../wheelhouse --offline
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from urllib.parse import urljoin
+
+# 只对“快且完整”的镜像做实测；官方 PyPI 不参与测速（慢，且仅作兜底时用）。
+# 阿里云实测 0.7-8 MB/s 波动大、且 torch_npu 常 404（同步不全），默认不测。
+MIRRORS = [
+    ("tuna", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+    ("huawei", "https://repo.huaweicloud.com/repository/pypi/simple"),
+]
+FALLBACK_MIRROR = ("official", "https://pypi.org/simple")
+DEFAULT_PACKAGES = (
+    "transformers==5.16.1 peft==0.20.0 accelerate matplotlib sentencepiece "
+    "protobuf decorator scipy attrs psutil"
+)
+# torch 真正需要的运行时依赖（--no-deps 安装后必须补齐；CUDA/nvidia 依赖全部跳过）
+TORCH_RUNTIME_DEPS = ["filelock", "typing-extensions", "setuptools<82", "sympy", "networkx", "jinja2", "fsspec"]
+BENCH_BYTES = 16 * 1024 * 1024
+
+
+def log(msg):
+    print(f"[env_setup] {msg}", flush=True)
+
+
+def run(cmd, **kw):
+    log("$ " + " ".join(cmd))
+    t = time.time()
+    r = subprocess.run(cmd, **kw)
+    if r.returncode != 0:
+        raise SystemExit(f"[env_setup] command failed ({r.returncode}): {' '.join(cmd)}")
+    return time.time() - t
+
+
+def host_arch():
+    m = os.uname().machine
+    return "aarch64" if m in ("aarch64", "arm64") else "x86_64"
+
+
+def wheel_tag():
+    return f"cp{sys.version_info.major}{sys.version_info.minor}"
+
+
+def find_wheel_url(index_url, pkg, version):
+    """从 simple 索引找 cpXY / <arch> / <version> 的最大 wheel 链接。"""
+    url = f"{index_url.rstrip('/')}/{pkg}/"
+    req = urllib.request.Request(url, headers={"User-Agent": "pip/24.0"})
+    html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+    links = re.findall(r'href="([^"]+)"', html)
+    plat = host_arch()
+    tag = wheel_tag()
+    cand = [
+        l for l in links
+        if tag in l and plat in l and f"/{pkg}-{version}-" in l
+        and (l.endswith(".whl") or ".whl#" in l)
+    ]
+    if not cand:
+        return None
+    return urljoin(url, cand[-1])
+
+
+def fetch_html(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "pip/24.0"})
+    return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "ignore")
+
+
+def index_has_wheel(index_url, pkg, version):
+    """判断某索引是否有 cpXY/<arch>/version 的 wheel（+cpu 的 + 可能被编码为 %2B）。"""
+    try:
+        html = fetch_html(f"{index_url.rstrip('/')}/{pkg}/")
+    except Exception:
+        return False
+    tag = wheel_tag()
+    plat = host_arch()
+    key = version if "+" in version else version + "-"
+    keys = [f"{pkg}-{key}", f"{pkg}-{key.replace('+', '%2B')}"]
+    for l in re.findall(r'href="([^"]+)"', html):
+        if tag in l and plat in l and any(k in l for k in keys) and ".whl" in l:
+            return True
+    return False
+
+
+def speed_test(index_url, pkg, version, nbytes=BENCH_BYTES, timeout=30):
+    """Range GET 实测吞吐（MB/s）。返回 (MB/s, 下载字节, 说明)。"""
+    try:
+        wheel = find_wheel_url(index_url, pkg, version)
+        if not wheel:
+            return 0.0, 0, "no cp312/aarch64 wheel in index"
+        req = urllib.request.Request(
+            wheel, headers={"User-Agent": "pip/24.0", "Range": f"bytes=0-{nbytes - 1}"}
+        )
+        t0 = time.time()
+        got = 0
+        with urllib.request.urlopen(req, timeout=min(timeout, 15)) as r:
+            while got < nbytes:
+                if time.time() - t0 > timeout:  # 总时限，避免慢源把整体卡住
+                    break
+                chunk = r.read(min(1024 * 256, nbytes - got))
+                if not chunk:
+                    break
+                got += len(chunk)
+        dt = max(time.time() - t0, 1e-6)
+        return got / dt / 1048576.0, got, wheel
+    except Exception as e:  # 单个镜像失败不影响其它候选
+        return 0.0, 0, f"{type(e).__name__}: {str(e)[:80]}"
+
+
+def benchmark_mirrors(pkg, version):
+    log(f"镜像测速：{pkg}=={version} 前 {BENCH_BYTES // 1048576} MB（Range GET）")
+    rows = []
+    for name, url in MIRRORS:
+        mbps, got, info = speed_test(url, pkg, version)
+        rows.append((name, url, mbps, got, info))
+        log(f"  {name:<9} {mbps:8.2f} MB/s  ({got / 1048576:.1f} MB)")
+    rows.sort(key=lambda r: r[2], reverse=True)
+    best = rows[0]
+    if best[2] < 0.5:  # 实测全挂时兜底官方（不参与测速，省时间）
+        best = (FALLBACK_MIRROR[0], FALLBACK_MIRROR[1], 0.0, 0, "fallback")
+        log("候选镜像测速 <0.5 MB/s，回退官方 PyPI")
+    log(f"选用镜像: {best[0]} ({best[2]:.2f} MB/s)")
+    return best[0], best[1], best[2], [(n, round(m, 2)) for n, _, m, _, _ in rows]
+
+
+def wheelhouse_has(wh, names, versions=None):
+    if not wh or not os.path.isdir(wh):
+        return False
+    files = os.listdir(wh)
+    for n in names:
+        pat = n.replace("-", "_")
+        if not any(f.startswith(pat + "-") and f.endswith(".whl") for f in files):
+            return False
+    if versions:
+        for n, v in versions.items():
+            pat = n.replace("-", "_").lower()
+            if not any(f.startswith(pat + "-" + v) and f.endswith(".whl") for f in files):
+                return False
+    return True
+
+
+def wheelhouse_torch_build(wh, version):
+    """看 wheelhouse 里的是 CPU 还是 CUDA 版 torch wheel。"""
+    if not wh or not os.path.isdir(wh):
+        return ""
+    for f in os.listdir(wh):
+        if not f.endswith(".whl") or not f.startswith(f"torch-{version}"):
+            continue
+        if f.startswith(f"torch-{version}+cpu") or f.startswith(f"torch-{version}%2Bcpu"):
+            return "cpu"
+        return "cuda"
+    return ""
+
+
+def detect_cann_env():
+    """按常见安装路径找 CANN set_env.sh；找不到返回空串。"""
+    import glob
+    cands = [
+        "/usr/local/Ascend/ascend-toolkit/set_env.sh",
+        "/usr/local/Ascend/cann/set_env.sh",
+        "/usr/local/Ascend/ascend-toolkit/latest/set_env.sh",
+    ]
+    cands += sorted(glob.glob("/data/cann*/Ascend/cann/set_env.sh"), reverse=True)
+    cands += sorted(glob.glob("/data/cann*/Ascend/cann-*/set_env.sh"), reverse=True)
+    cands += sorted(glob.glob("/usr/local/Ascend/cann-*/set_env.sh"), reverse=True)
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--venv", default=".venv")
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--torch", default="2.11.0")
+    ap.add_argument("--torch-npu", default="2.11.0")
+    ap.add_argument("--torch-index", default="https://download.pytorch.org/whl/cpu",
+                    help="CPU 版 torch 索引；有 cpXY/<arch> wheel 时优先（无 nvidia 依赖）")
+    ap.add_argument("--torch-build", choices=["cpu", "cuda"], default="cpu")
+    ap.add_argument("--packages", default=DEFAULT_PACKAGES)
+    ap.add_argument("--wheelhouse", default="")
+    ap.add_argument("--save-wheels", action="store_true", help="安装后把 wheel 缓存到 wheelhouse")
+    ap.add_argument("--offline", action="store_true", help="只用 wheelhouse，不访问网络")
+    ap.add_argument("--no-benchmark", action="store_true")
+    ap.add_argument("--json-out", default="")
+    ap.add_argument("--cann-env", default="", help="CANN set_env.sh 路径；用于验证 torch_npu 可导入")
+    args = ap.parse_args()
+
+    t_all = time.time()
+    timings = {}
+    py = args.python
+    pip = [py, "-m", "pip"]
+    wh = os.path.abspath(args.wheelhouse) if args.wheelhouse else ""
+    if wh:
+        os.makedirs(wh, exist_ok=True)
+
+    torch_pkgs = [f"torch=={args.torch}", f"torch_npu=={args.torch_npu}"]
+    # peft / accelerate 硬依赖 torch：若让 pip 正常解析，它会顺着 torch 的 METADATA
+    # 把 cuda-toolkit / nvidia-* 又装回来。它们其余的依赖已被 transformers/torch deps 覆盖，
+    # 因此单独用 --no-deps 安装。
+    all_pkgs = args.packages.split()
+    torch_adjacent = [p for p in all_pkgs if p.split("==")[0].strip() in ("peft", "accelerate")]
+    rest = [p for p in all_pkgs if p not in torch_adjacent]
+    log(f"packages: rest={rest} torch_adjacent(no-deps)={torch_adjacent}")
+
+    # 1) venv
+    if not os.path.exists(os.path.join(args.venv, "bin", "python")):
+        timings["create_venv_s"] = run([args.python, "-m", "venv", args.venv])
+        py = os.path.join(args.venv, "bin", "python")
+        pip = [py, "-m", "pip"]
+    else:
+        py = os.path.join(args.venv, "bin", "python")
+        pip = [py, "-m", "pip"]
+        timings["create_venv_s"] = 0.0
+    log(f"venv: {os.path.abspath(args.venv)} ({py})")
+
+    # 2) 选源：wheelhouse 优先，其次测速，最后官方兜底
+    offline = args.offline or wheelhouse_has(wh, ["torch", "torch_npu", "transformers", "peft"])
+    index_args = []
+    if offline and wh:
+        log(f"wheelhouse 命中：{wh} -> 离线安装")
+        index_args = ["--no-index", "--find-links", wh]
+        timings["mirror_s"] = 0.0
+        chosen = ("wheelhouse", wh, 0.0, [])
+    elif args.offline:
+        raise SystemExit("[env_setup] --offline 但 wheelhouse 不完整（需要 torch / torch_npu 轮子）")
+    else:
+        t0 = time.time()
+        if args.no_benchmark:
+            chosen = ("tuna", dict((n, u) for n, u in MIRRORS)["tuna"], 0.0, [])
+            log("跳过测速，默认清华 TUNA")
+        else:
+            chosen = benchmark_mirrors("torch", args.torch)
+        timings["mirror_s"] = round(time.time() - t0, 2)
+        index_args = ["-i", chosen[1]]
+
+    # 3) pip 自身（离线时跳过）
+    if not offline:
+        run(pip + ["install", "-q", "--upgrade", "pip"] + index_args)
+
+    # 4) torch：优先 PyTorch 官方 CPU wheel（~148MB、零 nvidia 依赖，NPU 上完全可用）。
+    #    CPU wheel 不存在时才回落到镜像的 CUDA build（会多下 ~2.8GB nvidia 轮子）。
+    cpu_spec = f"torch=={args.torch}+cpu"
+    if offline and wh:
+        tb = wheelhouse_torch_build(wh, args.torch)
+        use_cpu = tb == "cpu"
+        log(f"wheelhouse torch build: {tb or 'unknown'}")
+    else:
+        use_cpu = args.torch_build == "cpu" and index_has_wheel(args.torch_index, "torch", f"{args.torch}+cpu")
+    timings["torch_build"] = "cpu" if use_cpu else "cuda"
+    torch_index_args = index_args if offline else ["-i", args.torch_index]
+    if use_cpu:
+        log(f"torch: 使用 CPU wheel {cpu_spec}（{'wheelhouse' if offline else args.torch_index}）")
+        run(pip + ["install"] + torch_index_args + ["--no-deps", cpu_spec])
+        timings["install_torch_s"] = run(
+            pip + ["install"] + index_args + ["--no-deps", f"torch_npu=={args.torch_npu}"]
+        )
+    else:
+        log("torch: CPU wheel 不可用，回退镜像 CUDA build（会随 torch 拉取 nvidia 依赖，较慢）")
+        timings["install_torch_s"] = run(pip + ["install"] + index_args + torch_pkgs)
+    # 5) 补齐 torch 运行时依赖（小包）
+    timings["install_torch_deps_s"] = run(pip + ["install"] + index_args + TORCH_RUNTIME_DEPS)
+    # 6) 其余包（transformers/matplotlib/...，依赖由 pip 正常解析；它们不硬依赖 torch）
+    timings["install_rest_s"] = run(pip + ["install"] + index_args + rest)
+    # 7) peft / accelerate：--no-deps，避免顺带解析 torch 的 CUDA 依赖
+    if torch_adjacent:
+        timings["install_torch_adjacent_s"] = run(
+            pip + ["install"] + index_args + ["--no-deps"] + torch_adjacent
+        )
+
+    # 8) 可选：缓存 wheel 供下次离线复用（同样分段，禁止把 nvidia 轮子带进 wheelhouse）
+    if args.save_wheels and wh and not offline:
+        t0 = time.time()
+        if use_cpu:
+            run(pip + ["download", "-i", args.torch_index, "--no-deps", "-d", wh, cpu_spec])
+            run(pip + ["download"] + index_args + ["--no-deps", "-d", wh, f"torch_npu=={args.torch_npu}"])
+        else:
+            run(pip + ["download"] + index_args + ["--no-deps", "-d", wh] + torch_pkgs)
+        run(pip + ["download"] + index_args + ["-d", wh] + rest)
+        run(pip + ["download"] + index_args + ["-d", wh] + TORCH_RUNTIME_DEPS)
+        # python3.12 的 venv 不再自带 setuptools，而 torch 的 METADATA 要求 setuptools<82，
+        # 离线安装必须把它也缓存进来
+        run(pip + ["download"] + index_args + ["--no-deps", "-d", wh, "setuptools<82"])
+        if torch_adjacent:
+            run(pip + ["download"] + index_args + ["--no-deps", "-d", wh] + torch_adjacent)
+        timings["save_wheels_s"] = round(time.time() - t0, 2)
+
+    # 9) 验证版本。注意：transformers 5.x 在 import 时就会探测 torch_npu
+    #    (is_torch_npu_available -> import torch_npu)，而 torch_npu 需要 CANN 动态库
+    #    (libhccl.so)。所以验证必须 source CANN set_env.sh，否则会报“装完就失败”。
+    cann_env = args.cann_env or detect_cann_env()
+    code = (
+        "import os;os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD']='0';"
+        "import torch,torch_npu,transformers,peft;"
+        "print('torch',torch.__version__,'torch_npu',torch_npu.__version__,"
+        "'transformers',transformers.__version__,'peft',peft.__version__)"
+    )
+    t0 = time.time()
+    if cann_env:
+        import shlex
+        log(f"验证（source {cann_env}）")
+        subprocess.run(
+            ["bash", "-c", f"source {shlex.quote(cann_env)} && {shlex.quote(py)} -c {shlex.quote(code)}"],
+            check=True,
+        )
+        timings["verify_torch_npu"] = True
+        timings["cann_env"] = cann_env
+    else:
+        log("未找到 CANN set_env.sh：跳过 torch_npu 导入验证；运行前务必 source CANN 环境")
+        timings["verify_torch_npu"] = False
+    timings["verify_s"] = round(time.time() - t0, 2)
+
+    timings["total_s"] = round(time.time() - t_all, 2)
+    timings["mirror"] = chosen[0]
+    timings["mirror_speed_MBps"] = chosen[2]
+    timings["benchmark"] = chosen[3]
+    log("用时汇总: " + json.dumps(timings, ensure_ascii=False))
+    if args.json_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)) or ".", exist_ok=True)
+        json.dump(timings, open(args.json_out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        log(f"timings -> {args.json_out}")
+
+
+if __name__ == "__main__":
+    main()
