@@ -78,11 +78,21 @@ def validate_gap(data: dict, root: Path, operator: str) -> list[str]:
         errors.append("evidence must list nonempty files under the adaptation")
     if stage == "optimization":
         baseline = data.get("baseline")
-        if not isinstance(baseline, dict) or not nonempty_local_file(root, baseline.get("artifact")):
-            errors.append("optimization requires a local baseline.artifact")
-        wall_clock = baseline.get("wall_clock_s") if isinstance(baseline, dict) else None
+        baseline = baseline if isinstance(baseline, dict) else {}
+        artifact_path = baseline.get("artifact")
+        wall_clock = baseline.get("wall_clock_s")
         if not finite_number(wall_clock) or wall_clock <= 0:
             errors.append("baseline.wall_clock_s must be finite and positive")
+        if not nonempty_local_file(root, artifact_path):
+            errors.append("optimization requires a local baseline.artifact")
+        else:
+            try:
+                measurement = read_object(root / artifact_path)
+            except (OSError, ValueError) as exc:
+                errors.append(f"baseline.artifact is not valid JSON evidence: {exc}")
+            else:
+                if "wall_clock_s" in measurement and measurement["wall_clock_s"] != wall_clock:
+                    errors.append("baseline.wall_clock_s must match its measurement")
     return errors
 
 

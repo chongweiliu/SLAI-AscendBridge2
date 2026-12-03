@@ -140,22 +140,24 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
             reference_path.relative_to(operator_root)
         except ValueError:
             errors.append(f"reference.{field} must be inside adaptation/operators/<operator>/")
-        if not reference_path.is_file():
-            errors.append(f"reference.{field} not found: {value}")
+        if not reference_path.is_file() or reference_path.stat().st_size == 0:
+            errors.append(f"reference.{field} missing or empty: {value}")
 
     build = data.get("build") if isinstance(data.get("build"), dict) else {}
     for field in ("shared_library", "registered_op"):
         if not build.get(field):
             errors.append(f"build.{field} is required")
     shared_library = build.get("shared_library")
-    if isinstance(shared_library, str) and shared_library:
+    if nonempty_text(shared_library):
         library_path = (base_dir / shared_library).resolve()
         try:
             library_path.relative_to(operator_root)
         except ValueError:
             errors.append("build.shared_library must be inside adaptation/operators/<operator>/")
-        if not library_path.is_file():
-            errors.append(f"build.shared_library not found: {shared_library}")
+        if not library_path.is_file() or library_path.stat().st_size == 0:
+            errors.append(f"build.shared_library missing or empty: {shared_library}")
+    elif shared_library:
+        errors.append("build.shared_library must be a path")
     for field in ("load_passed", "registration_passed"):
         if build.get(field) is not True:
             errors.append(f"build.{field} must be true")
@@ -269,8 +271,11 @@ def validate_gap_resolution(data: dict, gap: dict, base: Path) -> list[str]:
     if runtime.get("backend") != "npu" or runtime.get("implementation") != resolution.get("implementation"):
         errors.append("integration artifact must identify the selected implementation on NPU")
     invocations, fallbacks = runtime.get("invocation_count"), runtime.get("fallback_count")
-    if type(invocations) is not int or invocations < 1 or type(fallbacks) is not int or fallbacks != 0:
-        errors.append("integration must record actual invocations with zero fallback")
+    required_invocations = MIN_REAL_WEIGHT_SAMPLES if method == "cannbot" or gap["stage"] == "optimization" else 1
+    if type(invocations) is not int or invocations < required_invocations or type(fallbacks) is not int or fallbacks != 0:
+        errors.append(f"integration must record at least {required_invocations} actual invocations with zero fallback")
+    if method == "cannbot" and integration.get("invocation_count") != invocations:
+        errors.append("CANNBot integration invocation count must match the runtime artifact")
 
     if gap["stage"] == "optimization":
         baseline_path = integration.get("baseline_artifact")
@@ -279,6 +284,8 @@ def validate_gap_resolution(data: dict, gap: dict, base: Path) -> list[str]:
         baseline = _load_runtime_artifact(base, baseline_path, "integration.baseline_artifact", errors)
         if any(baseline.get(field) != gap[field] for field in ("model_id", "operator")):
             errors.append("baseline artifact must match the model and operator")
+        if baseline.get("backend") != "npu" or not nonempty_text(baseline.get("command")) or not nonempty_local_file(base, baseline.get("log")):
+            errors.append("baseline artifact must record its NPU backend, command and nonempty local log")
         if not nonempty_text(baseline.get("comparison_id")) or baseline.get("comparison_id") != runtime.get("comparison_id"):
             errors.append("baseline and perf must have the same workload comparison_id")
         baseline_time, perf_time = baseline.get("wall_clock_s"), runtime.get("wall_clock_s")
@@ -318,7 +325,7 @@ def check_operators(adaptation: Path, *, stage: str | None = None, model_id: str
                 continue
             if stage in {"adaptation", "benchmark"} and gap["stage"] != "adaptation":
                 continue
-        elif stage == "adaptation" or not (manifest.is_file() or (directory / "op_kernel").is_dir() or (directory / "op_extension").is_dir()):
+        elif not (manifest.is_file() or (directory / "op_kernel").is_dir() or (directory / "op_extension").is_dir()):
             # Searching for a candidate alone does not create a custom operator.
             continue
 

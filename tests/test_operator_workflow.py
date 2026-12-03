@@ -402,14 +402,16 @@ class AcceptanceTests(unittest.TestCase):
             }
             library = adaptation / "operators/example/build/libexample.so"
             library.parent.mkdir(parents=True)
-            library.touch()
+            library.write_bytes(b"library test fixture")
             implementation = adaptation / "operators/example/reference/upstream.cu"
             implementation.parent.mkdir(parents=True)
-            implementation.touch()
+            implementation.write_text("implementation test fixture", encoding="utf-8")
             golden = adaptation / "operators/example/scripts/golden.py"
             golden.parent.mkdir(parents=True)
-            golden.touch()
+            golden.write_text("golden test fixture", encoding="utf-8")
             self.assertEqual(operator_acceptance.validate_acceptance(manifest, adaptation), [])
+            library.write_bytes(b"")
+            self.assertTrue(any("shared_library missing or empty" in error for error in operator_acceptance.validate_acceptance(manifest, adaptation)))
 
     def test_composed_torch_npu_implementation_is_rejected(self):
         errors = operator_acceptance.validate_acceptance(

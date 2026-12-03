@@ -91,7 +91,7 @@ python scripts/check_operator_acceptance.py --adapt adaptations/<model>
 }
 ```
 
-性能缺口使用 `stage=optimization` 以及 `kind=cpu_fallback` 或 `kind=performance`，同时记录 `baseline.artifact` 和 `baseline.wall_clock_s`。派发前运行：
+性能缺口使用 `stage=optimization` 以及 `kind=cpu_fallback` 或 `kind=performance`，同时记录指向本地 JSON 测量结果的 `baseline.artifact` 和 `baseline.wall_clock_s`。派发前运行：
 
 ```bash
 python scripts/check_operator_gap.py --adapt adaptations/<model> --operator example_op
@@ -104,7 +104,7 @@ python scripts/check_operator_gap.py --adapt adaptations/<model> --operator exam
 | `method` | `torch_native`、`torch_npu`、`gitcode_community`、`ascend_community` 或 `cannbot`。 |
 | `resolution` | `implementation` 记录实际 API 或实现。社区复用额外记录源码 `revision`。 |
 | `validation` | `artifact` 指向实际测量 JSON。JSON 包含 `model_id`、`operator`、`command`、`log` 与 `metrics`。`thresholds` 为按指标名索引的边界，例如 `{"max_abs_error":{"max":0.0001}}`。 |
-| `integration` | `artifact` 指向原模型调用证据 JSON，包含 `model_id`、`operator`、`command`、`log`、`backend="npu"`、`implementation`、`invocation_count` 和 `fallback_count=0`。 |
-| `integration.baseline_artifact` | 性能缺口必填，指向独立基线 JSON。两路证据包含相同的 `model_id`、`operator`、`comparison_id`、`sample_count`（至少 50）和 `pretrained_weights=true`，分别记录 `replacement_enabled=false/true` 及实测 `wall_clock_s`。 |
+| `integration` | `artifact` 指向原模型调用证据 JSON，包含 `model_id`、`operator`、`command`、`log`、`backend="npu"`、`implementation`、`invocation_count` 和 `fallback_count=0`。性能缺口和 CANNBot 自研需要至少 50 次实测调用。 |
+| `integration.baseline_artifact` | 性能缺口必填，指向独立基线 JSON。两路证据包含相同的 `model_id`、`operator`、`comparison_id`、`sample_count`（至少 50）和 `pretrained_weights=true`，分别记录 `replacement_enabled=false/true`、NPU 后端、执行命令、日志及实测 `wall_clock_s`。 |
 
 CANNBot 自研沿用前文的搜索、参考实现、构建和覆盖字段，另外记录 `build.cannbot_commit` 和 `build.command`。社区搜索失败时保留缺口工件，等待恢复。正式完成检查可以使用 `--stage adaptation|benchmark|optimization`，并通过 `--model-id` 校对工件归属。单算子回报前可追加 `--operator <op>`，看板完成检查会覆盖阶段相关的全部算子。仅含社区搜索报告的目录无需生产自研算子清单。

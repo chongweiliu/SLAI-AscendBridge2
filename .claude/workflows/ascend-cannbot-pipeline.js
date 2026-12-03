@@ -159,7 +159,7 @@ const GAP_SCHEMA = {
           op_name: { type: 'string' },
           math: { type: 'string' },
           gap_type: { type: 'string', enum: ['precision', 'performance', 'missing'] },
-          decision: { type: 'string', enum: ['ascend_c', 'shim', 'skip'] },
+          decision: { type: 'string', enum: ['ascend_c', 'shim', 'skip', 'search_incomplete'] },
           rationale: { type: 'string' },
           ub_limit: { type: 'string' },
           precision_req: { type: 'string' },
@@ -491,6 +491,12 @@ const gap = await agent(gapPrompt, {
   label: 'operator-gap',
 })
 log('OperatorGap: has_gap=' + gap.has_gap + ' candidates=' + gap.candidates.length)
+
+const unresolvedSearch = gap.candidates.filter(function (c) { return c.decision === 'search_incomplete' })
+if (unresolvedSearch.length > 0) {
+  log('OperatorGap 社区搜索待验证：' + unresolvedSearch.map(function (op) { return op.op_name }).join(', '))
+  return { model_id: modelId, stage: 'OperatorGap', status: 'search_incomplete', gap }
+}
 
 const ascendOps = gap.candidates.filter(function (c) { return c.decision === 'ascend_c' })
 const invalidSearchOps = ascendOps.filter(function (op) {

@@ -91,6 +91,15 @@ class OperatorGapContractTests(unittest.TestCase):
         self.assertEqual(len(outcomes), 2)
         self.assertEqual(sum(bool(errors) for _, errors in outcomes), 1)
 
+    def test_adaptation_rejects_an_unverified_custom_kernel_directory(self):
+        (self.folder / "op_kernel").mkdir()
+        self.assertTrue(check_operators(self.base, stage="adaptation")[0][1])
+
+    def test_optimization_dispatch_rejects_non_json_baseline(self):
+        self.gap.update(stage="optimization", kind="performance", baseline={"artifact": self.log, "wall_clock_s": 2.0})
+        self.write("operator_gap.json", self.gap)
+        self.assertTrue(any("baseline.artifact is not valid JSON" in error for error in load_gap(self.base, self.operator)[1]))
+
     def test_optimization_requires_independent_matching_runs(self):
         workload = {**self.artifact, "comparison_id": "real-model-test", "sample_count": 50, "pretrained_weights": True}
         self.gap.update(
@@ -100,11 +109,15 @@ class OperatorGapContractTests(unittest.TestCase):
         )
         self.manifest["stage"] = "optimization"
         self.manifest["integration"]["baseline_artifact"] = self.gap["baseline"]["artifact"]
-        self.runtime.update(workload, replacement_enabled=True, wall_clock_s=1.5)
-        self.write("baseline.json", {**workload, "replacement_enabled": False, "wall_clock_s": 2.0})
+        self.runtime.update(workload, replacement_enabled=True, wall_clock_s=1.5, invocation_count=50)
+        self.write("baseline.json", {**workload, "replacement_enabled": False, "wall_clock_s": 2.0, "backend": "npu"})
         self.complete()
         self.assertFalse(check_operators(self.base, stage="benchmark"))
         self.assertEqual(check_operators(self.base, stage="optimization")[0][1], [])
+        self.runtime["invocation_count"] = 1
+        self.write("integration.json", self.runtime)
+        self.assertTrue(any("at least 50 actual invocations" in error for error in check_operators(self.base, stage="optimization")[0][1]))
+        self.runtime["invocation_count"] = 50
         self.runtime["wall_clock_s"] = 2.5
         self.write("integration.json", self.runtime)
         self.assertTrue(any("improvement" in error for error in check_operators(self.base, stage="optimization")[0][1]))
