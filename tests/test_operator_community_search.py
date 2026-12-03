@@ -6,12 +6,13 @@ from urllib.parse import parse_qs, urlsplit
 from scripts import search_operator_communities as search
 
 
-def search_page(page, results, *, total, page_count, page_size=100, has_more=False):
+def search_page(page, results, *, total, page_count, page_size=100, has_more=False, displayable_total=None):
     return {
         "page_num": page,
         "page_size": page_size,
         "page_count": page_count,
         "total": total,
+        "displayable_total": total if displayable_total is None else displayable_total,
         "has_more": has_more,
         "is_truncated": False,
         "content": results,
@@ -67,6 +68,19 @@ class OperatorCommunitySearchTests(unittest.TestCase):
         self.assertIn("duplicate_match", result["issues"])
         self.assertIn("match_outside_namespace", result["issues"])
 
+    def test_retains_candidates_when_inventory_endpoint_is_unavailable(self):
+        args = Namespace(operator="op", query=["op"], timeout=5, workers=1)
+        results = (
+            search_page(1, [hit("Ascend/a", "impl.cpp")], total=1, page_count=1),
+            search_page(1, [], total=0, page_count=0),
+        )
+        with patch.object(search, "enumerate_repositories", side_effect=RuntimeError("HTTP 429")), patch.object(search, "_request_json", side_effect=results):
+            report = search.build_report(args)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["repositories_expected"], 0)
+        self.assertEqual(report["matches"][0]["path"], "impl.cpp")
+        self.assertIn("inventory_unavailable", report["query_audits"][0]["issues"])
+
     def test_clean_namespace_pagination_does_not_claim_inventory_coverage(self):
         args = Namespace(operator="op", query=["op"], timeout=5, workers=1)
         no_results = search_page(1, [], total=0, page_count=0)
@@ -83,6 +97,125 @@ class OperatorCommunitySearchTests(unittest.TestCase):
         self.assertFalse(report["repository_index_coverage_verified"])
         self.assertFalse(report["complete"])
         self.assertEqual(report["decision"], "search_incomplete")
+
+    def test_scoped_query_accepts_only_proven_full_early_pagination(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        for displayable_total, good in ((2, True), (1, False)):
+            with self.subTest(displayable_total=displayable_total):
+                responses = [
+                    search_page(1, [hit("cann/a", "a.cpp")], total=2, page_count=2, displayable_total=displayable_total),
+                    search_page(2, [hit("cann/a", "b.cpp")], total=2, page_count=2, displayable_total=displayable_total),
+                ]
+                with patch.object(search, "_request_json", side_effect=responses) as request:
+                    audit = search.search_namespace("cann", "selective_scan", repository=repository)
+                self.assertEqual(audit["complete"], good)
+                self.assertEqual(bool(audit["warnings"]), good)
+                self.assertEqual(parse_qs(urlsplit(request.call_args.args[0]).query)["repo"], ["cann/a"])
+
+    def test_scoped_query_rejects_match_from_same_org_but_other_repository(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        response = search_page(1, [hit("cann/b", "b.cpp")], total=1, page_count=1)
+        with patch.object(search, "_request_json", return_value=response):
+            audit = search.search_namespace("cann", "selective_scan", repository=repository)
+        self.assertFalse(audit["complete"])
+        self.assertEqual(audit["matches"], [])
+        self.assertIn("match_outside_repository", audit["issues"])
+
+    def test_scoped_zero_hits_require_positive_head_canary(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        branch = {"name": "master", "default": True, "commit": {"id": head}}
+        no_results = search_page(1, [], total=0, page_count=0)
+        for canary in (None, {"revision": head, "query": "readme_content", "path": "README.md", "branch": "master"}):
+            with self.subTest(canary=canary):
+                with (
+                    patch.object(search, "_request_json", return_value=no_results),
+                    patch.object(search, "_repo_api", return_value=branch),
+                    patch.object(search, "_index_canary", return_value=canary),
+                ):
+                    row, audits, errors = search._audit_repository(repository, ["op"], 5)
+                self.assertEqual(row["status"] == "covered_by_repository_search", canary is not None)
+                self.assertEqual(bool(errors), canary is None)
+                self.assertEqual(audits[0]["head_delta"]["complete"], canary is not None)
+
+    def test_repository_report_separates_head_delta_from_index_totals(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        indexed = "b" * 40
+        positive = hit("cann/a", "original.cpp") | {"commit_id": indexed}
+        page = search_page(1, [positive], total=1, page_count=1)
+        branch = {"name": "master", "default": True, "commit": {"id": head}}
+        diff = {
+            "base_commit": {"sha": indexed},
+            "merge_base_commit": {"sha": indexed},
+            "commits": [{"sha": head}],
+            "files": [{"filename": "new.cpp", "status": "added", "truncated": False, "patch": "@@ -0,0 +1 @@\n+void op() {}"}],
+            "truncated": False,
+        }
+        args = Namespace(operator="op", query=["op"], timeout=5, workers=1, verify_repositories=True)
+
+        with (
+            patch.object(search, "_request_json", return_value=page),
+            patch.object(search, "_repo_api", side_effect=[branch, diff]) as api,
+        ):
+            report = search._build_repository_report(args, ["op"], [repository], [], [])
+
+        self.assertTrue(report["complete"])
+        self.assertTrue(report["repository_query_coverage_verified"])
+        self.assertFalse(report["repository_index_coverage_verified"])
+        self.assertEqual(report["query_audits"][0]["results_fetched"], 1)
+        self.assertEqual(report["query_audits"][0]["head_delta"]["files_examined"], 1)
+        self.assertEqual([match["path"] for match in report["matches"]], ["original.cpp", "new.cpp"])
+        self.assertIn(f"{indexed}...{head}?straight=true", api.call_args.args[1])
+
+    def test_repository_audit_rejects_truncated_head_delta(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        indexed = "b" * 40
+        positive = hit("cann/a", "original.cpp") | {"commit_id": indexed}
+        page = search_page(1, [positive], total=1, page_count=1)
+        branch = {"name": "master", "default": True, "commit": {"id": head}}
+        with patch.object(search, "_request_json", return_value=page), patch.object(search, "_repo_api", side_effect=[branch, {"truncated": True}]):
+            row, audits, errors = search._audit_repository(repository, ["op"], 5)
+        self.assertEqual(row["status"], "search_incomplete")
+        self.assertTrue(errors)
+        self.assertFalse(audits[0]["head_delta"]["complete"])
+        self.assertEqual(audits[0]["matches"][0]["path"], "original.cpp")
+
+    def test_empty_changed_file_requires_head_blob_proof(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        indexed = "b" * 40
+        diff = {
+            "base_commit": {"sha": indexed},
+            "merge_base_commit": {"sha": indexed},
+            "commits": [{"sha": head}],
+            "files": [{"filename": ".gitkeep", "status": "added", "truncated": False, "patch": "", "additions": 0, "deletions": 0}],
+            "truncated": False,
+        }
+        for size in (0, 15):
+            with self.subTest(size=size), patch.object(search, "_repo_api", side_effect=[diff, {"type": "file", "size": size}]):
+                if size == 0:
+                    delta = search._compare_head(repository, indexed, head, ["op"], 5)
+                    self.assertTrue(delta["complete"])
+                    self.assertEqual(delta["files_examined"], 1)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "nonempty file"):
+                        search._compare_head(repository, indexed, head, ["op"], 5)
+
+    def test_compare_rejects_unflagged_patch_line_count_mismatch(self):
+        repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        indexed = "b" * 40
+        diff = {
+            "base_commit": {"sha": indexed},
+            "merge_base_commit": {"sha": indexed},
+            "commits": [{"sha": head}],
+            "files": [{"filename": "op.cpp", "status": "added", "truncated": False, "patch": "@@ -0,0 +1,2 @@\n+void op() {}", "additions": 2, "deletions": 0}],
+            "truncated": False,
+        }
+        with patch.object(search, "_repo_api", return_value=diff), self.assertRaisesRegex(RuntimeError, "patch line counts"):
+            search._compare_head(repository, indexed, head, ["op"], 5)
 
 
 if __name__ == "__main__":

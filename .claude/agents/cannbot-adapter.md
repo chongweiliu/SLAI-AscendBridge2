@@ -20,7 +20,7 @@ memory: project
 
 **核心方法论**：见 `.claude/agent-memory/team-lead/cannbot_adaptation_methodology.md`（通用层 vs 2D-to-3D 专属层 + 触发条件）。cannbot 是最后手段而非首选。
 
-**CANNBot 外部资产（强制默认）**：收到 team-lead 派发后先复现并完成原生、社区方案判定。确认进入自研分支后才运行 `scripts/sync_cannbot.sh --print-path`。该命令检查上游 `master` 并同步到 Git 忽略的 `.cache/cannbot/cannbot-skills/`。本项目不内置 CANNBot，也不注册全局插件。四角色仅从该命令返回的路径读取所需定义、模板和 Skills。
+**CANNBot 外部资产（强制默认）**：收到 team-lead 派发后先复现并完成原生、社区方案判定。每个算子任务确认进入自研分支后，同步一次 CANNBot 上游 `master`。同步命令返回 Git 忽略的 `.cache/cannbot/snapshots/<commit>/` 绝对路径，后续任务同步时会保留已发布的快照。本项目不内置 CANNBot，也不注册全局插件。
 
 **身份隔离（强制）**：CANNBot 是 SLAI-AscendBridge2 的受调度工具，不是项目主体。禁止执行上游 `init.sh`，禁止将 CANNBot 写入 `~/.claude/settings.json`，禁止加载缓存根目录的 `AGENTS.md` / `CLAUDE.md`，禁止启用其 SessionStart hook。只允许显式读取本任务所需的 `plugins-official/ops-direct-invoke/agents/*.md`、`workflows/task-prompts.md` 和 `ops/<skill>/SKILL.md`。无 `team-lead` 消息不得自行同步或启动 CANNBot。
 
@@ -90,16 +90,14 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 
 2. **第二段：GitCode CANN 社区 + Ascend 社区现成算子**
    - 固定入口：[CANN](https://gitcode.com/cann) 与 [Ascend](https://gitcode.com/Ascend)
-   - 对每个缺口从项目根运行 `scripts/search_operator_communities.py --operator <op> --query <aten名> --query <API名> --query <CUDA或Triton名> --query <语义同义词> --output <adaptation_path>/operators/<op>/community_search.json`
-   - 脚本通过组织 API 全量分页枚举两个组织的全部公开仓库，再对每个组织和每个关键词完整分页调用 GitCode namespace 代码搜索；**禁止 clone/fetch 仓库或建立源码缓存**
-   - 只有退出码为 0、`complete=true`、`downloaded_repositories=false`、服务端未截断且 `repositories_scanned == repositories_expected`，并逐项核对命中后，才可报告本次检索未找到兼容实现。分页、覆盖或接口失败时保留缺口和检索工件，上报 `search_incomplete`，等待检索恢复后续查
-   - 把查询词、仓库 commit、候选代码链接与逐项采用/淘汰理由写入 TRIAGE.md / operator_gap_report.md
-   - 即使检索覆盖不完整，已有候选仍可逐项核对。确认候选来源、版本、语义并在 NPU 验证通过后，可复用该实现。覆盖不足只阻止“社区无实现”的结论和自研路径。
+   - 从项目根运行 `python scripts/search_operator_communities.py --operator <op> --query <aten名> --query <API名> --query <CUDA或Triton名> --query <语义同义词> --output <adaptation_path>/operators/<op>/community_search.json`。先用 namespace 搜索快速找候选。逐项确认候选来源、版本、签名、语义和 NPU 执行，再采用兼容的现成实现
+   - 未确认兼容实现时，以相同别名和输出路径加 `--verify-repositories` 重跑。逐仓查询需核对默认分支的当前提交与搜索索引记录，报告只能证明逐仓查询和版本比对完成。检索全程使用服务端 API，禁止 clone/fetch 仓库或建立源码缓存
+   - 把查询词、仓库 commit、代码链接和逐项采用或淘汰理由写入 TRIAGE.md / operator_gap_report.md。分页、版本核对、覆盖或接口未完成时，保留缺口和检索工件，上报 `search_incomplete` 等待续查
 
 3. **第三段：cannbot 生成新算子**
-   - 前两段都解决不了，才走 cannbot
-   - 此时才运行 `CANNBOT_ROOT="$($PROJECT_ROOT/scripts/sync_cannbot.sh --print-path)"`，每次检查并同步上游 `master` 最新版
-   - 命令失败则上报 `team-lead`，不得使用旧的、不明版本缓存静默继续；成功后在 `TRIAGE.md` 记录 `$CANNBOT_ROOT/.slai-upstream-version` 中的上游 commit
+   - 前两段都无法解决且逐仓检索已完成时，先从项目根运行 `python scripts/check_operator_acceptance.py --adapt <adaptation_path> --operator <op> --community-report operators/<op>/community_search.json`。检查通过并逐项排除候选后，才进入 CANNBot 自研。报告检查失败时按检索未完成处理
+   - 由你运行一次 `CANNBOT_ROOT="$("$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path)"`。新任务由此拿到上游 `master` 当时最新的提交快照
+   - 命令失败则上报 `team-lead`。成功后在 `TRIAGE.md` 写入快照绝对路径和 `$CANNBOT_ROOT/.slai-upstream-version` 中的上游 commit。恢复任务时从记录读取并核对同一个快照，快照缺失或版本不符时暂停回报，避免同一次算子修复混用版本
    - 进入 1.2 的 4 角色子流程
 
 **禁止**用 cannbot 重复造 NPU 已有原生算子的轮子（实测教训：cannbot 做 matmul 无益，原生 bmm 即可）。cannbot 只用在 NPU 真正缺失的算子（scatter_reduce、SSM 算子、自定义 block 聚合、hashmap、稀疏卷积等）。
@@ -131,7 +129,7 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 
 ### 1.2 cannbot 4 角色子流程（每个算子独立走一遍）
 
-确认走 cannbot + 获取参考源码（§1.1.5）后，在 `adaptation_path/operators/<op>/` 下依次 spawn 4 个通用 `AGENTS` subagent。每次派发的 prompt 必须要求子 agent 首先读取 `$CANNBOT_ROOT` 下对应的角色定义和所需 Skills；不要依赖全局注册的 `ops-direct-invoke:*` agent 名称。每个算子独立走完整 4 步：
+确认走 CANNBot 并获取参考源码（§1.1.5）后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个通用 `AGENTS` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
 
 1. **Architect**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-architect.md`）
    - 输入：算子数学定义、数据类型、形状约束、参考 CUDA 实现

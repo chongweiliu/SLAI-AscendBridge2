@@ -46,6 +46,119 @@ def _complete_query_audit(item: Any) -> bool:
     )
 
 
+REPOSITORY_SEARCH_MODE = "gitcode_repository_code_search"
+NAMESPACE_SEARCH_MODE = "gitcode_namespace_code_search"
+
+
+def validate_community_report(report: dict, *, require_scoped: bool = False) -> list[str]:
+    errors = []
+    mode = report.get("search_mode")
+    scoped = mode == REPOSITORY_SEARCH_MODE
+    if report.get("contract_version") != 1 or mode not in (REPOSITORY_SEARCH_MODE, NAMESPACE_SEARCH_MODE):
+        errors.append("community search report has an unsupported contract or search mode")
+    if require_scoped and not scoped:
+        errors.append("custom generation requires a verified repository-scoped search")
+    if scoped and report.get("repository_query_coverage_verified") is not True:
+        errors.append("community repository query coverage is unverified")
+    if report.get("downloaded_repositories") is not False:
+        errors.append("community search must not download repositories")
+    if report.get("complete") is not True:
+        errors.append("community search report is incomplete")
+    if report.get("repositories_scanned") != report.get("repositories_expected"):
+        errors.append("community search did not scan every enumerated repository")
+    if report.get("repositories_failed") != 0:
+        errors.append("community search report contains failed repositories")
+
+    queries = report.get("queries")
+    if not isinstance(queries, list) or not queries or not all(nonempty_text(query) for query in queries):
+        errors.append("community search report has no valid queries")
+        queries = []
+    source_rows = report.get("sources")
+    if not isinstance(source_rows, list) or any(not isinstance(item, dict) for item in source_rows):
+        return [*errors, "community search report has invalid sources"]
+    source_urls = {item["organization_url"] for item in source_rows if nonempty_text(item.get("organization_url"))}
+    missing_sources = REQUIRED_SOURCES - source_urls
+    if missing_sources:
+        errors.append(f"community search report missing sources: {sorted(missing_sources)}")
+    enumerated = sum(item.get("repositories_enumerated", 0) for item in source_rows if type(item.get("repositories_enumerated")) is int)
+    expected = report.get("repositories_expected")
+    if type(expected) is not int or expected <= 0 or enumerated != expected:
+        errors.append("community search source counts do not match repositories_expected")
+
+    repository_rows = report.get("repositories")
+    status = "covered_by_repository_search" if scoped else "covered_by_namespace_search"
+    if not isinstance(repository_rows, list) or len(repository_rows) != expected:
+        return [*errors, "community search report does not contain one record per repository"]
+    if any(not isinstance(item, dict) or item.get("status") != status or not nonempty_text(item.get("default_branch")) for item in repository_rows):
+        return [*errors, "community search report contains an uncovered repository record"]
+
+    if scoped:
+        repos = {item["repository"]: item for item in repository_rows if nonempty_text(item.get("repository"))}
+        if len(repos) != expected:
+            errors.append("community repository search has missing or duplicate repositories")
+        for source in source_rows:
+            namespace = source.get("organization_url")
+            if nonempty_text(namespace) and sum(url.casefold().startswith(namespace.casefold() + "/") for url in repos) != source.get("repositories_enumerated"):
+                errors.append(f"community repository count differs from the inventory for {namespace}")
+        for repo in repos.values():
+            head, indexed = repo.get("head_revision"), repo.get("index_revision")
+            if not nonempty_text(head) or not nonempty_text(indexed):
+                errors.append("community repository evidence must identify the default branch HEAD and indexed revision")
+        audit_key, scopes = "repository", repos
+    else:
+        audit_key = "organization"
+        scopes = {source["organization"] for source in source_rows if nonempty_text(source.get("organization"))}
+
+    query_audits = report.get("query_audits")
+    if not isinstance(query_audits, list) or any(not isinstance(item, dict) or not nonempty_text(item.get(audit_key)) or not nonempty_text(item.get("query")) for item in query_audits):
+        return [*errors, "community search report does not audit every source/query pair"]
+    actual = {(item[audit_key], item["query"]) for item in query_audits}
+    expected_audits = {(scope, query) for scope in scopes for query in queries}
+    if actual != expected_audits or len(query_audits) != len(expected_audits):
+        errors.append("community search report does not audit every source/query pair")
+    if any(not _complete_query_audit(item) for item in query_audits):
+        errors.append(f"community {'repository' if scoped else 'namespace'} search is incomplete or truncated")
+
+    if scoped:
+        for item in query_audits:
+            repo = repos.get(item["repository"])
+            if repo is None:
+                continue
+            head, indexed = repo.get("head_revision"), repo.get("index_revision")
+            if item.get("head_revision") != head or item.get("index_revision") != indexed:
+                errors.append("community query revisions must match the repository evidence")
+            if head != indexed:
+                delta = item.get("head_delta")
+                if not isinstance(delta, dict) or delta.get("complete") is not True:
+                    errors.append("community search of a stale index requires a complete comparison to HEAD")
+
+    matches = report.get("matches")
+    if not isinstance(matches, list):
+        errors.append("community search report has no structured matches list")
+    elif any(not isinstance(item, dict) or item.get("evidence_truncated") is not False or not all(nonempty_text(item.get(field)) for field in ("repository", "path", "revision", "url")) for item in matches):
+        errors.append("community search match evidence is incomplete or truncated")
+    return errors
+
+
+def check_community_report(base: Path, operator: str, path: object, *, require_scoped: bool) -> list[str]:
+    if not OPERATOR_NAME.fullmatch(operator):
+        return ["operator must be a single directory name"]
+    if not nonempty_text(path):
+        return ["search.community_report is required"]
+    report_file = (base / path).resolve()
+    operator_root = (base / "operators" / operator).resolve()
+    if not operator_root.is_relative_to(base.resolve()) or not report_file.is_relative_to(operator_root):
+        return ["search.community_report must be inside adaptation/operators/<operator>/"]
+    try:
+        report = read_object(report_file)
+    except (OSError, ValueError) as exc:
+        return [f"invalid community search report: {exc}"]
+    errors = validate_community_report(report, require_scoped=require_scoped)
+    if require_scoped and report.get("operator") != operator:
+        errors.append("community report must match the operator")
+    return errors
+
+
 def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
     errors: list[str] = []
     operator_name = str(data.get("operator") or "").strip()
@@ -72,62 +185,7 @@ def validate_acceptance(data: dict[str, Any], base_dir: Path) -> list[str]:
         errors.append("custom operator requires community_existing_implementation_found=false")
     if search.get("community_candidates_reviewed") is not True:
         errors.append("search.community_candidates_reviewed must be true")
-    report_path = search.get("community_report")
-    if not isinstance(report_path, str) or not report_path:
-        errors.append("search.community_report is required")
-    else:
-        report_file = (base_dir / report_path).resolve()
-        try:
-            report_file.relative_to(operator_root)
-        except ValueError:
-            errors.append("search.community_report must be inside adaptation/operators/<operator>/")
-        if not report_file.is_file():
-            errors.append(f"community search report not found: {report_path}")
-        else:
-            try:
-                report = read_object(report_file)
-            except (OSError, ValueError) as exc:
-                errors.append(f"invalid community search report: {exc}")
-            else:
-                if report.get("contract_version") != 1 or report.get("search_mode") != "gitcode_namespace_code_search":
-                    errors.append("community search report has an unsupported contract or search mode")
-                if report.get("downloaded_repositories") is not False:
-                    errors.append("community search must not download repositories")
-                if report.get("complete") is not True:
-                    errors.append("community search report is incomplete")
-                if report.get("repositories_scanned") != report.get("repositories_expected"):
-                    errors.append("community search did not scan every enumerated repository")
-                if report.get("repositories_failed") != 0:
-                    errors.append("community search report contains failed repositories")
-                if not isinstance(report.get("queries"), list) or not report.get("queries"):
-                    errors.append("community search report has no queries")
-                source_rows = [item for item in report.get("sources", []) if isinstance(item, dict)]
-                source_urls = {item.get("organization_url") for item in source_rows}
-                missing_sources = REQUIRED_SOURCES - source_urls
-                if missing_sources:
-                    errors.append(f"community search report missing sources: {sorted(missing_sources)}")
-                enumerated = sum(item.get("repositories_enumerated", 0) for item in source_rows if isinstance(item.get("repositories_enumerated"), int))
-                expected = report.get("repositories_expected")
-                repository_rows = report.get("repositories")
-                if not isinstance(expected, int) or expected <= 0 or enumerated != expected:
-                    errors.append("community search source counts do not match repositories_expected")
-                if not isinstance(repository_rows, list) or len(repository_rows) != expected:
-                    errors.append("community search report does not contain one record per repository")
-                elif any(not isinstance(item, dict) or item.get("status") != "covered_by_namespace_search" or not item.get("default_branch") for item in repository_rows):
-                    errors.append("community search report contains an uncovered repository record")
-                queries = report.get("queries") if isinstance(report.get("queries"), list) else []
-                query_audits = report.get("query_audits")
-                expected_audits = {(source.get("organization"), query) for source in source_rows for query in queries if source.get("organization")}
-                actual_audits = {(item.get("organization"), item.get("query")) for item in query_audits if isinstance(item, dict)} if isinstance(query_audits, list) else set()
-                if actual_audits != expected_audits or not isinstance(query_audits, list) or len(query_audits) != len(expected_audits):
-                    errors.append("community search report does not audit every source/query pair")
-                elif any(not _complete_query_audit(item) for item in query_audits):
-                    errors.append("community namespace search is incomplete or truncated")
-                matches = report.get("matches")
-                if not isinstance(matches, list):
-                    errors.append("community search report has no structured matches list")
-                elif any(not isinstance(item, dict) or item.get("evidence_truncated") is not False or not item.get("repository") or not item.get("path") or not item.get("revision") or not item.get("url") for item in matches):
-                    errors.append("community search match evidence is incomplete or truncated")
+    errors.extend(check_community_report(base_dir, operator_name, search.get("community_report"), require_scoped="method" in data))
 
     reference = data.get("reference") if isinstance(data.get("reference"), dict) else {}
     for field in ("implementation_source", "golden_implementation"):
@@ -233,12 +291,6 @@ def validate_gap_resolution(data: dict, gap: dict, base: Path) -> list[str]:
             errors.append("CANNBot requires a nonempty adaptation-local library")
         if not isinstance(build, dict) or not nonempty_text(build.get("cannbot_commit")) or not nonempty_text(build.get("command")):
             errors.append("CANNBot requires the upstream commit and build command")
-        search = data.get("search")
-        report = _load_runtime_artifact(base, search.get("community_report") if isinstance(search, dict) else None, "community report", errors)
-        if report.get("operator") != gap["operator"]:
-            errors.append("community report must match the operator")
-        if report.get("repository_index_coverage_verified") is not True:
-            errors.append("custom generation requires verified repository index coverage")
 
     validation = data.get("validation")
     if not isinstance(validation, dict):
@@ -352,8 +404,18 @@ def main() -> int:
     parser.add_argument("--stage", choices=("adaptation", "benchmark", "optimization"))
     parser.add_argument("--model-id")
     parser.add_argument("--operator")
+    parser.add_argument("--community-report", help="Check a repository-scoped report before starting custom generation")
     args = parser.parse_args()
     adaptation = resolve_adaptation(args.adapt)
+    if args.community_report:
+        if not args.operator:
+            parser.error("--community-report requires --operator")
+        errors = check_community_report(adaptation, args.operator, args.community_report, require_scoped=True)
+        for error in errors:
+            print(f"[operator-community] {error}")
+        if not errors:
+            print(f"[operator-community] report verified: {args.operator}")
+        return int(bool(errors))
     results = check_operators(adaptation, stage=args.stage, model_id=args.model_id, operator=args.operator)
     if not results and (args.stage is None or args.operator is not None):
         print(f"[operator-acceptance] no operator acceptance evidence found under {adaptation / 'operators'}")

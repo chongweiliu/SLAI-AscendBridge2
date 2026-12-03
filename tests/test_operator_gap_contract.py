@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.check_operator_acceptance import check_operators
+from scripts.check_operator_acceptance import check_operators, validate_community_report
 from scripts.check_operator_gap import load_gap
 
 
@@ -121,6 +121,61 @@ class OperatorGapContractTests(unittest.TestCase):
         self.runtime["wall_clock_s"] = 2.5
         self.write("integration.json", self.runtime)
         self.assertTrue(any("improvement" in error for error in check_operators(self.base, stage="optimization")[0][1]))
+
+
+class CommunityScopeAcceptanceTests(unittest.TestCase):
+    def test_new_generation_requires_each_repository_query_and_head_comparison(self):
+        indexed = "a" * 40
+        head = "b" * 40
+        sources = [{"organization": org, "organization_url": f"https://gitcode.com/{org}", "repositories_enumerated": 1} for org in ("Ascend", "cann")]
+        repositories = [
+            {
+                "repository": source["organization_url"] + "/operators",
+                "default_branch": "master",
+                "head_revision": head,
+                "index_revision": indexed,
+                "status": "covered_by_repository_search",
+            }
+            for source in sources
+        ]
+        queries = [
+            {
+                "repository": repo["repository"],
+                "query": "selected_op",
+                "head_revision": head,
+                "index_revision": indexed,
+                "head_delta": {"complete": True},
+                "complete": True,
+                "is_truncated": False,
+                "evidence_truncated": False,
+                "pages_expected": 0,
+                "pages_fetched": 1,
+                "results_expected": 0,
+                "results_fetched": 0,
+            }
+            for repo in repositories
+        ]
+        report = {
+            "contract_version": 1,
+            "search_mode": "gitcode_repository_code_search",
+            "complete": True,
+            "downloaded_repositories": False,
+            "repository_query_coverage_verified": True,
+            "repositories_expected": 2,
+            "repositories_scanned": 2,
+            "repositories_failed": 0,
+            "sources": sources,
+            "repositories": repositories,
+            "queries": ["selected_op"],
+            "query_audits": queries,
+            "matches": [],
+        }
+        self.assertEqual(validate_community_report(report, require_scoped=True), [])
+        wrong_revision = queries[0] | {"index_revision": "wrong"}
+        wrong_scope = report | {"query_audits": [wrong_revision, queries[1]]}
+        self.assertTrue(any("revisions must match" in error for error in validate_community_report(wrong_scope, require_scoped=True)))
+        queries[0]["head_delta"] = {"complete": False}
+        self.assertTrue(any("complete comparison" in error for error in validate_community_report(report, require_scoped=True)))
 
 
 if __name__ == "__main__":

@@ -3,8 +3,7 @@
 // 扩大可适配模型范围（专治算子缺口型模型：带稀疏卷积/哈希表/QEF/光栅化的 3D 生成、SSM 算子、block-sparse attention 等）。
 //
 // 编排原则：
-// - 只用项目已有 agent（model-crawler/adapter/benchmark-runner/npu-optimizer/business-benchmark/team-lead）
-//   + cannbot 自带 4 角色（运行 scripts/sync_cannbot.sh 后从 .cache/cannbot 显式读取），不引入新 agent。
+// - 使用项目已有 agent。cannbot-adapter 核验社区报告并为四个 CANNBot 角色同步同一提交快照。
 // - 每阶段与 board.db 绑定：agent 内部走 board_ops.py 的 assign_*_task / update_*_status 受控接口。
 // - 副作用（写库、文件生成）全在 subagent 内；workflow 自身只编排、传上下文、过 gate、分支。
 // - Stage 2 命中算子缺口且 decision=ascend_c 时，Stage 3 用 pipeline() 逐算子跑 cannbot 4 步子流程。
@@ -187,6 +186,19 @@ const GAP_SCHEMA = {
   additionalProperties: false,
 }
 
+const CANNBOT_SOURCE_SCHEMA = {
+  type: 'object',
+  properties: {
+    checked_operators: { type: 'array', items: { type: 'string' } },
+    snapshot_path: { type: 'string' },
+    commit: { type: 'string' },
+    success: { type: 'boolean' },
+    notes: { type: 'string' },
+  },
+  required: ['checked_operators', 'snapshot_path', 'commit', 'success', 'notes'],
+  additionalProperties: false,
+}
+
 const ARCH_SCHEMA = {
   type: 'object',
   properties: {
@@ -209,7 +221,7 @@ const WALK_SCHEMA = {
     blocking_issues: { type: 'integer' },
     notes: { type: 'string' },
   },
-  required: ['op_name', 'success'],
+  required: ['op_name', 'success', 'blocking_issues'],
   additionalProperties: false,
 }
 
@@ -476,7 +488,7 @@ const gapPrompt = [
     : [
         '1. 跑 trace / demo 或 accuracy_run 带 --profile-level L1，定位 CPU fallback 算子与性能热点。',
         '2. 先查标准 PyTorch 原生 NPU dispatch，再查 torch_npu 是否存在单一、公开、语义等价的原生接口。若没有这种接口，结论必须是 torch_npu_native_interface_found=false；禁止把多个 torch_npu 接口拼装后声称原生接口存在，也禁止采用这种拼装作为本阶段的算子补齐方案。',
-        '3. 对每个缺口运行 scripts/search_operator_communities.py：通过 API 枚举 https://gitcode.com/Ascend 和 https://gitcode.com/cann 的全部公开仓库，并对两个 namespace 的每个关键词完整翻页搜索。禁止 clone/fetch 仓库。查询词覆盖 aten 名、Python API、CUDA/Triton 名、模型函数名和语义同义词。报告写到 operators/<op>/community_search.json。脚本非零退出、服务端截断或 report.complete!=true 时只能返回 search_incomplete，不得判定社区无实现。',
+        '3. 对每个缺口运行 scripts/search_operator_communities.py：通过 API 枚举 https://gitcode.com/Ascend 和 https://gitcode.com/cann 的全部公开仓库，并用 --verify-repositories 按仓库和关键词完整翻页搜索。禁止 clone/fetch 社区仓库。查询词覆盖 aten 名、Python API、CUDA/Triton 名、模型函数名和语义同义词。报告写到 operators/<op>/community_search.json，并用 scripts/check_operator_acceptance.py --community-report 校验。脚本非零退出、服务端截断或 report.complete!=true 时只能返回 search_incomplete，不得判定社区无实现。',
         '4. 产 ' + ctx.adaptation_path + '/operator_gap_report.md：逐项引用 community_search.json 中的仓库、commit 和命中链接；写明功能、输入/输出/语义、缺口类型、候选可用性、采用方案、UB 与精度约束。',
         '5. 【优先级，严格按序】标准 PyTorch 原生 NPU > 单一 torch_npu 原生接口 > CANN 官方/Ascend 社区现成算子 > C++ CppExtension 降级 > cannbot 新算子。cannbot 只在前述方案均不适用且社区全量搜索完成时才 decision=ascend_c。',
         '6. 仅列真正值得 cannbot 补齐的算子。python shim 可接受则 decision=shim；无价值则 skip。decision=ascend_c 时 location 必须为 adaptation_local。',
@@ -499,6 +511,12 @@ if (unresolvedSearch.length > 0) {
 }
 
 const ascendOps = gap.candidates.filter(function (c) { return c.decision === 'ascend_c' })
+const customOpNames = ascendOps.map(function (op) { return op.op_name })
+if (!REPLAY && ascendOps.length > 0 && (!gap.has_gap ||
+    new Set(customOpNames).size !== customOpNames.length ||
+    customOpNames.some(function (name) { return typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name) }))) {
+  return { model_id: modelId, stage: 'OperatorGap', status: 'invalid_custom_operator_list', gap }
+}
 const invalidSearchOps = ascendOps.filter(function (op) {
   return op.torch_npu_native_interface_found ||
     op.torch_npu_composed_implementation_used ||
@@ -542,45 +560,87 @@ if (gap.has_gap && ascendOps.length > 0) {
       return { model_id: modelId, stage: 'CannbotDev', status: 'operator_integration_failed', integration }
     }
   } else {
+    function matchesOperatorNames(names) {
+      return Array.isArray(names) && names.length === customOpNames.length &&
+        new Set(names).size === customOpNames.length &&
+        customOpNames.every(function (name) { return names.includes(name) })
+    }
+
+    const quotedPath = "'" + ctx.adaptation_path.replace(/'/g, "'\"'\"'") + "'"
+    const reportChecks = customOpNames.map(function (name) {
+      return 'python3 "$PROJECT_ROOT/scripts/check_operator_acceptance.py" --adapt ' + quotedPath +
+        ' --operator ' + name + ' --community-report operators/' + name + '/community_search.json'
+    })
+    const sourcePrompt = [
+      commonPreamble(ctx),
+      '',
+      '这是 team-lead 派发的自研准备任务。作为 cannbot-adapter，先用工具在项目根执行下方 shell 命令，再据实回传结果。',
+      '任一逐仓报告检查失败时停止，不得同步 CANNBot 或修改报告，success=false。仅把检查退出码为 0 的算子列入 checked_operators。',
+      'set -e',
+      ...reportChecks,
+      '"$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path',
+      '报告全部通过后只同步一次。读取同步命令输出的快照绝对路径及其中 .slai-upstream-version 的 commit。回传 checked_operators、snapshot_path、commit、success 和实际执行结果 notes。失败时尚未取得的路径和 commit 用空字符串。',
+      '后续四角色共用本次快照。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
+    ].join('\n')
+    const source = await agent(sourcePrompt, {
+      agentType: 'cannbot-adapter',
+      schema: CANNBOT_SOURCE_SCHEMA,
+      phase: 'CannbotDev',
+      label: 'cannbot-source',
+    })
+    if (!source || source.success !== true || !matchesOperatorNames(source.checked_operators) ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(source.commit) ||
+        typeof source.snapshot_path !== 'string' || !source.snapshot_path.startsWith('/') ||
+        !source.snapshot_path.endsWith('/.cache/cannbot/snapshots/' + source.commit)) {
+      log('CannbotDev: 社区报告或 CANNBot 快照检查未通过')
+      return { model_id: modelId, stage: 'CannbotDev', status: 'operator_preflight_failed', source }
+    }
+
     log('CannbotDev: 对 ' + ascendOps.length + ' 个算子跑 cannbot 4 步子流程（pipeline 无 barrier）')
 
   function operatorsDirFor(op) {
     return ctx.adaptation_path + '/operators/' + op.op_name
   }
 
+  function roleSource(role) {
+    return '先核对只读快照 ' + source.snapshot_path + '/.slai-upstream-version 的 commit=' + source.commit +
+      '，再读取同一快照下的 plugins-official/ops-direct-invoke/agents/ascendc-kernel-' + role +
+      '.md 及所需模板与 Skills。读取失败或提交不匹配即停止。禁止再次同步、执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。'
+  }
+
   function archPrompt(op) {
     return [
       commonPreamble(ctx),
       '',
-      '先运行 $PROJECT_ROOT/scripts/sync_cannbot.sh --print-path 获取 CANNBOT_ROOT，并读取 $CANNBOT_ROOT/plugins-official/ops-direct-invoke/agents/ascendc-kernel-architect.md 与其中点名的 Skills。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
+      roleSource('architect'),
       '你是 ascendc-kernel-architect。任务：为算子 ' + op.op_name + ' 做架构设计。',
       '工作目录：' + operatorsDirFor(op),
       '算子数学定义：' + op.math,
       '缺口类型：' + op.gap_type + '；精度要求：' + (op.precision_req || '对齐 torch 参考实现') + '；UB 限制：' + (op.ub_limit || '默认 192KB') + '。',
       '背景：该算子是模型 ' + modelId + ' 在 Ascend NPU 上的 CPU fallback / 性能瓶颈，需要补齐为 Ascend C 直调算子，注册为 torch.ops.npu.' + op.op_name + '。',
-      '设计前必须读取 ' + op.community_search_report + '，并先获取上游 CUDA/Triton 原始实现、纯 Torch golden 和模型真实调用契约；路径写入 operators/' + op.op_name + '/docs/TRIAGE.md。缺少任一项时 success=false。',
+      '设计前读取已核验的 ' + operatorsDirFor(op) + '/community_search.json，并获取上游 CUDA/Triton 原始实现、纯 Torch golden 和模型真实调用契约；在 operators/' + op.op_name + '/docs/TRIAGE.md 记录这些路径和 CANNBot 快照路径、commit。缺少任一项时 success=false。',
       '产出：DESIGN.md + PLAN.md（写入工作目录）。遵循 CANNBot 工作流规范。',
       '返回 schema：op_name / design_path / plan_path / success / notes。',
     ].join('\n')
   }
 
-  function walkPrompt(_prev, op) {
+  function walkPrompt(op) {
     return [
       commonPreamble(ctx),
       '',
-      '先运行 $PROJECT_ROOT/scripts/sync_cannbot.sh --print-path 获取 CANNBOT_ROOT，并读取 $CANNBOT_ROOT/plugins-official/ops-direct-invoke/agents/ascendc-kernel-design-reviewer.md 与其中点名的 Skills。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
+      roleSource('design-reviewer'),
       '你是 ascendc-kernel-design-reviewer。任务：独立审查 ' + op.op_name + ' 的设计（不参与开发）。',
       '工作目录：' + operatorsDirFor(op) + '。读取架构师产出的 DESIGN.md / PLAN.md。',
-      '从可实现性角度产出 WALKTHROUGH.md 质疑清单。',
+      '从可实现性角度产出 WALKTHROUGH.md 质疑清单，blocking_issues 填未解决的阻塞问题数，全部解决后才可填 0。',
       '返回 schema：op_name / walkthrough_path / success / blocking_issues / notes。',
     ].join('\n')
   }
 
-  function devPrompt(_prev, op) {
+  function devPrompt(op) {
     return [
       commonPreamble(ctx),
       '',
-      '先运行 $PROJECT_ROOT/scripts/sync_cannbot.sh --print-path 获取 CANNBOT_ROOT，并读取 $CANNBOT_ROOT/plugins-official/ops-direct-invoke/agents/ascendc-kernel-developer.md 与其中点名的 Skills。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
+      roleSource('developer'),
       '你是 ascendc-kernel-developer。任务：实现 ' + op.op_name + '。',
       '工作目录：' + operatorsDirFor(op) + '。读取 DESIGN.md / PLAN.md / WALKTHROUGH.md。',
       '产出 op_kernel/*.asc、op_host/*.asc、op_extension/*.cpp（register.cpp 注册 torch.ops.npu.' + op.op_name + '），编译出 .so，写测试用例。',
@@ -590,11 +650,11 @@ if (gap.has_gap && ascendOps.length > 0) {
     ].join('\n')
   }
 
-  function reviewPrompt(_prev, op) {
+  function reviewPrompt(op) {
     return [
       commonPreamble(ctx),
       '',
-      '先运行 $PROJECT_ROOT/scripts/sync_cannbot.sh --print-path 获取 CANNBOT_ROOT，并读取 $CANNBOT_ROOT/plugins-official/ops-direct-invoke/agents/ascendc-kernel-reviewer.md 与其中点名的 Skills。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
+      roleSource('reviewer'),
       '你是 ascendc-kernel-reviewer。任务：独立审查 ' + op.op_name + ' 的代码与精度。',
       '工作目录：' + operatorsDirFor(op) + '。读取已实现代码与测试。',
       '独立构建验证、100 分制代码质量评估、精度验证，产出 REVIEW.md。',
@@ -603,19 +663,27 @@ if (gap.has_gap && ascendOps.length > 0) {
     ].join('\n')
   }
 
+  function passedRole(result, op) {
+    return result && result.success === true && result.op_name === op.op_name
+  }
+
   const cannbotResults = await pipeline(
     ascendOps,
     function (op) {
       return agent(archPrompt(op), { agentType: 'AGENTS', schema: ARCH_SCHEMA, phase: 'CannbotDev', label: 'arch:' + op.op_name })
     },
-    function (_prev, op) {
-      return agent(walkPrompt(_prev, op), { agentType: 'AGENTS', schema: WALK_SCHEMA, phase: 'CannbotDev', label: 'walk:' + op.op_name })
+    function (architect, op) {
+      if (!passedRole(architect, op)) return null
+      return agent(walkPrompt(op), { agentType: 'AGENTS', schema: WALK_SCHEMA, phase: 'CannbotDev', label: 'walk:' + op.op_name })
     },
-    function (_prev, op) {
-      return agent(devPrompt(_prev, op), { agentType: 'AGENTS', schema: DEV_SCHEMA, phase: 'CannbotDev', label: 'dev:' + op.op_name })
+    function (designReview, op) {
+      if (!passedRole(designReview, op) || designReview.blocking_issues !== 0) return null
+      return agent(devPrompt(op), { agentType: 'AGENTS', schema: DEV_SCHEMA, phase: 'CannbotDev', label: 'dev:' + op.op_name })
     },
-    function (_prev, op) {
-      return agent(reviewPrompt(_prev, op), { agentType: 'AGENTS', schema: CANNBOT_REVIEW_SCHEMA, phase: 'CannbotDev', label: 'rev:' + op.op_name })
+    async function (developer, op) {
+      if (!passedRole(developer, op) || developer.tests_pass !== true) return null
+      const review = await agent(reviewPrompt(op), { agentType: 'AGENTS', schema: CANNBOT_REVIEW_SCHEMA, phase: 'CannbotDev', label: 'rev:' + op.op_name })
+      return passedRole(review, op) ? review : null
     }
   )
 
@@ -626,7 +694,7 @@ if (gap.has_gap && ascendOps.length > 0) {
       Object.keys(r.metrics || {}).length > 0
   })
   log('CannbotDev: ' + okOps.length + '/' + ascendOps.length + ' 算子通过设计与精度审查')
-  if (okOps.length !== ascendOps.length) {
+  if (!matchesOperatorNames(okOps.map(function (op) { return op.op_name }))) {
     return { model_id: modelId, stage: 'CannbotDev', status: 'operator_validation_failed', passed: okOps.length, expected: ascendOps.length }
   }
 
@@ -639,7 +707,7 @@ if (gap.has_gap && ascendOps.length > 0) {
     '1. 写 cannbot_ops.py：CANNBOT_OPS 总开关 + 逐算子 CANNBOT_{OP} 覆盖，默认开启；加载各 .so，注册 torch.ops.npu.{op}。',
     '2. e2e 稳定性验证：在真实 pipeline 中多次调用（如 24 层 × 50 样本连续调用，含大 N/Cin/Co 配置），e2e_stable=true。',
     '3. 若 kernel 实测慢于原方案或必须默认关闭，保留源码和设计文档，但 success=false；不得把禁用或 fallback 状态计为 operator_gap_fixed。',
-    '4. 每个算子生成 operators/<op>/acceptance.json，完整填写 search/reference/build/validation/integration 结构化证据；运行 scripts/check_operator_acceptance.py --adapt ' + ctx.adaptation_path + ' 并通过。',
+    '4. 每个算子生成 operators/<op>/acceptance.json，完整填写 search/reference/build/validation/integration 结构化证据，build.cannbot_commit 记录 ' + source.commit + '。运行 scripts/check_operator_acceptance.py --adapt ' + ctx.adaptation_path + ' 并通过。',
     '5. 把 .so 路径、torch_op_name、enabled_by_default 记入 notes。验收运行期间禁止 fallback。',
     '返回 schema：ops_integrated / loader_path / e2e_stable / e2e_calls / libraries_loaded / registrations_verified / fallback_used / acceptance_manifests / success / notes。',
   ].join('\n')
@@ -653,7 +721,7 @@ if (gap.has_gap && ascendOps.length > 0) {
   log('CannbotDev 集成：e2e_stable=' + integration.e2e_stable + ' ops=' + integration.ops_integrated.length)
   if (!integration.success || !integration.e2e_stable || integration.e2e_calls < 50 ||
       !integration.libraries_loaded || !integration.registrations_verified || integration.fallback_used ||
-      integration.ops_integrated.length !== ascendOps.length || integration.acceptance_manifests.length !== ascendOps.length) {
+      !matchesOperatorNames(integration.ops_integrated) || integration.acceptance_manifests.length !== ascendOps.length) {
     return { model_id: modelId, stage: 'CannbotDev', status: 'operator_integration_failed', integration }
   }
   } // end non-REPLAY cannbot dev

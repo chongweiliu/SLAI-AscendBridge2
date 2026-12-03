@@ -54,6 +54,7 @@
 
 ```bash
 python scripts/search_operator_communities.py \
+  --verify-repositories \
   --operator example_op \
   --query aten::example_op \
   --query example_op \
@@ -61,9 +62,16 @@ python scripts/search_operator_communities.py \
   --output adaptations/<model>/operators/example_op/community_search.json
 ```
 
-该命令只使用 GitCode 服务端 API，不得 clone、fetch 或缓存任何仓库源码。每次先重新分页枚举 [Ascend](https://gitcode.com/Ascend) 和 [CANN](https://gitcode.com/cann) 的全部公开仓库，再对两个 namespace 与每个关键词完整翻页执行代码搜索。任一枚举或搜索失败、分页异常、数量不一致或服务端截断都会阻断“社区无实现”的结论。刊载的候选仍可核对。当前 namespace API 能提供命中及分页信息，但缺少逐仓索引证明，所以脚本将 `repository_index_coverage_verified` 保持为 `false`，不会把 `queries_complete` 当成全仓覆盖。
+默认搜索用于快速获取候选。`--verify-repositories` 枚举 [Ascend](https://gitcode.com/Ascend) 和 [CANN](https://gitcode.com/cann) 的公开仓库，按仓库和关键词逐一查询并检查默认分支版本。索引滞后时，检查固定版本之间可完整读取的差异。报告保留无法确认的仓库，查询、索引版本或差异不全时停止自研。命中候选仍可独立复核。搜索使用 GitCode 服务端 API，禁止下载仓库。逐仓查询完整仅覆盖声明的关键词和服务端索引范围。
 
-最终验收：
+进入自研前先校验搜索报告。
+
+```bash
+python scripts/check_operator_acceptance.py --adapt adaptations/<model> --operator example_op \
+  --community-report operators/example_op/community_search.json
+```
+
+最终验收
 
 ```bash
 python scripts/check_operator_acceptance.py --adapt adaptations/<model>

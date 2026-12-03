@@ -98,7 +98,7 @@ v2.2 新增 `cannbot-adapter` Agent、CANNBot 协同工作流和项目内同步�
 
 - 采用四级决策顺序：优先使用可在 Ascend 上直接执行的标准 PyTorch 算子；随后只接受 `torch_npu` 提供的单一、公开、语义等价的原生接口（没有单一接口就判定没有，禁止组合多个接口冒充原生算子）；再通过 GitCode 服务端 API 全量枚举并搜索 [CANN](https://gitcode.com/cann) 与 [Ascend](https://gitcode.com/Ascend) 社区，禁止为搜索下载仓库；只有这些路径均不可行且搜索报告完整时，才调用 CANNBot 生成 Ascend C 自定义算子
 - 仅在真正进入第四级方案时执行 `scripts/sync_cannbot.sh --print-path`；脚本每次都会检查 `https://gitcode.com/cann/cannbot-skills.git` 的 `master` 最新版本
-- CANNBot 只下载到当前项目的 `.cache/cannbot/cannbot-skills/`，该目录已被 Git 忽略；仓库不内置其源码，也不会在项目外或 Claude 全局目录安装插件
+- CANNBot 只下载到当前项目的 `.cache/cannbot/`。同步返回固定提交的快照路径，四个角色共用该快照。缓存已被 Git 忽略，仓库不内置其源码，也不会在项目外安装插件
 - 同步过程不会修改 `~/.claude/settings.json`，运行时也不会加载 CANNBot 根目录的 `AGENTS.md`、`CLAUDE.md` 或 `SessionStart` Hook，因此普通 Claude 会话仍将自己识别为 **SLAI-AscendBridge2**，不会自称 CANNBot
 - 需要生成自定义算子时，按 Architect → Design Reviewer → Developer → Reviewer 四个角色推进，再通过 `cannbot_ops.py` 接回模型适配主链路
 - 验收同时覆盖真实权重、至少 50 组输入的 fuzz 对比、精度与性能回归；必要时对非连续输入显式调用 `.contiguous()`，避免 CANN 混合调用造成结果异常
@@ -592,7 +592,7 @@ scripts/sync_cannbot.sh --print-path
 scripts/sync_cannbot.sh --status
 ```
 
-注意：不要直接在 `.cache/cannbot/cannbot-skills/` 中启动 Claude。CANNBot 是按需读取的外部能力来源，项目主体、任务编排和最终交付仍由 SLAI-AscendBridge2 负责。
+注意：不要直接在 `.cache/cannbot/snapshots/<commit>/` 中启动 Claude。CANNBot 是按需读取的外部能力来源，项目主体、任务编排和最终交付仍由 SLAI-AscendBridge2 负责。
 
 ---
 
