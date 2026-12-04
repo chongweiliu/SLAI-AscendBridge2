@@ -100,6 +100,8 @@ class PinnedOperatorSourceTests(unittest.TestCase):
             self.assertEqual(resumed["repositories_reused"], 2)
             self.assertEqual(resumed["matches"], report["matches"])
             self.assertEqual(validate_community_report(resumed, require_scoped=True), [])
+            path.write_text(json.dumps(report | {"source_matcher_version": "v1-unicode-0.0.0"}), encoding="utf-8")
+            self.assertEqual(search._load_source_resume(path, QUERY, [QUERY]), {})
 
     def test_unreadable_blob_keeps_tree_audited_and_blocks_completion(self):
         missing = "b" * 40

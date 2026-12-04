@@ -30,12 +30,12 @@ from typing import Any
 
 try:
     from scripts.check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
-    from scripts.gitcode_blob_scan import BlobScanner
+    from scripts.gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from scripts.gitcode_http import GitCodeRateLimiter
     from scripts.gitcode_source_tree import SourceTreeCache, list_source_blobs
 except ModuleNotFoundError:
     from check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
-    from gitcode_blob_scan import BlobScanner
+    from gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from gitcode_http import GitCodeRateLimiter
     from gitcode_source_tree import SourceTreeCache, list_source_blobs
 
@@ -739,6 +739,8 @@ def _load_source_resume(path: Path, operator: str, queries: list[str]) -> dict[s
         or sorted(report["queries"]) != sorted(queries)
     ):
         raise ValueError("source resume report must use the same operator, queries and pinned source scan policy")
+    if report.get("source_matcher_version") != SOURCE_MATCHER_VERSION:
+        return {}
     for key in ("repositories", "matches", "search_errors"):
         if not isinstance(report.get(key), list) or not all(isinstance(item, dict) and isinstance(item.get("repository"), str) for item in report[key]):
             raise ValueError(f"source resume report has invalid {key}")
@@ -889,6 +891,7 @@ def _build_pinned_source_report(
         "search_mode": PINNED_SOURCE_SEARCH_MODE,
         "search_endpoint": DETAIL_API_ROOT,
         "source_scan_policy": SOURCE_SCAN_POLICY,
+        "source_matcher_version": SOURCE_MATCHER_VERSION,
         "source_scan_stats": stats,
         "source_tree_stats": tree_stats,
         "downloaded_repositories": False,

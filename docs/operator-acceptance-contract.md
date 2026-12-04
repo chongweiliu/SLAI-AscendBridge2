@@ -71,7 +71,7 @@ python scripts/search_operator_communities.py \
 
 每轮 `--verify-sources` 重新枚举公开仓库并读取默认分支 HEAD，报告记录各仓的提交和核对时间。新版 HEAD 按其目录树扫描，哈希相同的子树和文件可以跨提交、仓库和算子复用。短语指纹能证明关键词未出现时直接记录未命中，可能命中时读取固定版本的文件精确确认。新增仓库、变更对象和证据不足的查询都由本轮处理。
 
-证据默认保存在 `.cache/operator-source-scan.sqlite3`，也可用 `--source-checkpoint` 指定共享路径。库中保存目录元数据、短语指纹和匹配证据。续跑同一算子时保留相同模式及查询，加 `--resume-report <上轮报告>`，脚本核对 HEAD 后复用完整的仓库记录。报告分别统计目录对象、文件读取、指纹排除和复用数量。
+证据默认保存在 `.cache/operator-source-scan.sqlite3`，也可用 `--source-checkpoint` 指定共享路径。库中保存目录元数据、短语指纹和匹配证据。匹配证据按匹配算法和 Python Unicode 数据版本复用。续跑同一算子时保留相同模式及查询，加 `--resume-report <上轮报告>`，脚本核对 HEAD 和匹配版本后复用完整的仓库记录。报告分别统计目录对象、文件读取、指纹排除和复用数量。
 
 进入自研前先校验搜索报告。
 

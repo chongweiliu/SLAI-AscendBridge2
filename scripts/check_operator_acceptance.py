@@ -14,8 +14,10 @@ from urllib.parse import quote
 
 try:
     from scripts.check_operator_gap import METHODS, OPERATOR_NAME, finite_number, load_gap, nonempty_local_file, nonempty_text, read_object, resolve_adaptation
+    from scripts.gitcode_blob_scan import SOURCE_MATCHER_VERSION
 except ModuleNotFoundError:
     from check_operator_gap import METHODS, OPERATOR_NAME, finite_number, load_gap, nonempty_local_file, nonempty_text, read_object, resolve_adaptation
+    from gitcode_blob_scan import SOURCE_MATCHER_VERSION
 
 MIN_REAL_WEIGHT_SAMPLES = 50
 COMMUNITY_METHODS = {"gitcode_community", "ascend_community"}
@@ -66,6 +68,8 @@ def validate_community_report(report: dict, *, require_scoped: bool = False) -> 
         errors.append("community search report has an unsupported contract or search mode")
     if require_scoped and not pinned:
         errors.append("custom generation requires a verified pinned source search")
+    if require_scoped and pinned and report.get("source_matcher_version") != SOURCE_MATCHER_VERSION:
+        errors.append("custom generation requires pinned source evidence from the current matcher version")
     if scoped and report.get("repository_query_coverage_verified") is not True:
         errors.append("community repository query coverage is unverified")
     if report.get("downloaded_repositories") is not False:

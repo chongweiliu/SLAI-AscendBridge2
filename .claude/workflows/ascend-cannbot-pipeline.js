@@ -488,7 +488,8 @@ const gapPrompt = [
     : [
         '1. 跑 trace / demo 或 accuracy_run 带 --profile-level L1，定位 CPU fallback 算子与性能热点。',
         '2. 先查标准 PyTorch 原生 NPU dispatch，再查 torch_npu 是否存在单一、公开、语义等价的原生接口。若没有这种接口，结论必须是 torch_npu_native_interface_found=false；禁止把多个 torch_npu 接口拼装后声称原生接口存在，也禁止采用这种拼装作为本阶段的算子补齐方案。',
-        '3. 对每个缺口运行 scripts/search_operator_communities.py：通过 API 枚举 https://gitcode.com/Ascend 和 https://gitcode.com/cann 的全部公开仓库，并用 --verify-repositories 按仓库和关键词完整翻页搜索。禁止 clone/fetch 社区仓库。查询词覆盖 aten 名、Python API、CUDA/Triton 名、模型函数名和语义同义词。报告写到 operators/<op>/community_search.json，并用 scripts/check_operator_acceptance.py --community-report 校验。脚本非零退出、服务端截断或 report.complete!=true 时只能返回 search_incomplete，不得判定社区无实现。',
+        '3. 对每个缺口运行 scripts/search_operator_communities.py。查询词覆盖 aten 名、Python API、CUDA/Triton 名、模型函数名和语义同义词，先用默认索引搜索和逐项验证快速发现可复用实现。禁止 clone/fetch 社区仓库。',
+        '   未确认可复用实现时，以相同查询词运行 --verify-sources --source-progress。脚本每轮重新枚举 Ascend 和 CANN 的公开仓库，核对最新默认分支 HEAD，仅复用已核验的不可变 Git 对象证据。相同模式与查询的旧报告可用 --resume-report。严格报告写到 operators/<op>/community_search.json，并用 scripts/check_operator_acceptance.py --community-report 校验。严格扫描或验收未完成时返回 search_incomplete。',
         '4. 产 ' + ctx.adaptation_path + '/operator_gap_report.md：逐项引用 community_search.json 中的仓库、commit 和命中链接；写明功能、输入/输出/语义、缺口类型、候选可用性、采用方案、UB 与精度约束。',
         '5. 【优先级，严格按序】标准 PyTorch 原生 NPU > 单一 torch_npu 原生接口 > CANN 官方/Ascend 社区现成算子 > C++ CppExtension 降级 > cannbot 新算子。cannbot 只在前述方案均不适用且社区全量搜索完成时才 decision=ascend_c。',
         '6. 仅列真正值得 cannbot 补齐的算子。python shim 可接受则 decision=shim；无价值则 skip。decision=ascend_c 时 location 必须为 adaptation_local。',

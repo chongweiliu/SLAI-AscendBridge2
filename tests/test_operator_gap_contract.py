@@ -6,6 +6,7 @@ from pathlib import Path
 
 from scripts.check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, SOURCE_SCAN_POLICY, check_operators, validate_community_report
 from scripts.check_operator_gap import load_gap
+from scripts.gitcode_blob_scan import SOURCE_MATCHER_VERSION
 
 
 class OperatorGapContractTests(unittest.TestCase):
@@ -208,6 +209,7 @@ class CommunityScopeAcceptanceTests(unittest.TestCase):
             "operator": "selected_op",
             "search_mode": PINNED_SOURCE_SEARCH_MODE,
             "source_scan_policy": SOURCE_SCAN_POLICY,
+            "source_matcher_version": SOURCE_MATCHER_VERSION,
             "complete": True,
             "downloaded_repositories": False,
             "repository_source_coverage_verified": True,
@@ -242,11 +244,13 @@ class CommunityScopeAcceptanceTests(unittest.TestCase):
         self.assertEqual(validate_community_report(self.pinned_report, require_scoped=True), [])
 
     def test_pinned_source_rejects_missing_or_inconsistent_proof(self):
-        for field in ("source_scan_policy", "repository_source_coverage_verified", "enumeration_errors", "search_errors"):
+        for field in ("source_scan_policy", "source_matcher_version", "repository_source_coverage_verified", "enumeration_errors", "search_errors"):
             with self.subTest(field=field):
                 report = deepcopy(self.pinned_report)
                 del report[field]
                 self.assertTrue(validate_community_report(report, require_scoped=True))
+        report = self.pinned_report | {"source_matcher_version": "v1-unicode-0.0.0"}
+        self.assertTrue(validate_community_report(report, require_scoped=True))
         for field, value in (("head_revision", "unknown"), ("source_tree_complete", False), ("source_blobs_scanned", 0), ("source_blobs_expected", True)):
             with self.subTest(field=field):
                 report = deepcopy(self.pinned_report)

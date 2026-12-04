@@ -2,14 +2,16 @@ import base64
 import hashlib
 import random
 import sqlite3
+import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from scripts import gitcode_blob_scan
 from scripts.gitcode_blob_scan import BlobScanner
 
 
@@ -128,7 +130,7 @@ class BlobScannerTests(unittest.TestCase):
     def test_broken_unknown_and_legacy_filters_trigger_verified_fetches(self):
         mutations = (
             "UPDATE blob_scan_filters SET bitmap=zeroblob(length(bitmap))",
-            "UPDATE blob_scan_filters SET version=version+999",
+            "UPDATE blob_scan_filters SET version='unknown-filter-version'",
             "DROP TABLE blob_scan_filters",
         )
         for mutation in mutations:
@@ -146,6 +148,69 @@ class BlobScannerTests(unittest.TestCase):
                     self.assertEqual(scanner.scan(api, sha)["target_kernel"]["count"], 1)
                     api.assert_called_once_with(f"git/blobs/{sha}")
                     self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
+
+    def test_casefold_cache_and_filters_do_not_cross_unicode_versions(self):
+        class LegacyUnicode(str):
+            def casefold(self):
+                return str(self)
+
+        class UpdatedUnicode(str):
+            def casefold(self):
+                return self.replace("\ua7cb", "\u0264")
+
+        self.assertTrue(gitcode_blob_scan.SOURCE_MATCHER_VERSION.endswith(f"-unicode-{unicodedata.unidata_version}"))
+        source = "kernel_\ua7cb_generation"
+        query = "kernel_\u0264_generation"
+        alias = "KERNEL_\u0264_GENERATION"
+        sha, payload = blob(source.encode("utf-8"))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            with (
+                patch.object(gitcode_blob_scan, "SOURCE_MATCHER_VERSION", "v1-unicode-15.0.0"),
+                patch.object(gitcode_blob_scan, "_text", return_value=LegacyUnicode(source)),
+            ):
+                with BlobScanner(path, [query]) as scanner:
+                    self.assertEqual(scanner.scan(lambda _: payload, sha)[query]["count"], 0)
+                with BlobScanner(path, [alias]) as scanner:
+                    never_fetch = Mock(side_effect=AssertionError)
+                    self.assertEqual(scanner.scan(never_fetch, sha)[alias]["count"], 0)
+                    self.assertEqual(scanner.stats()["blob_filter_negatives"], 1)
+                    never_fetch.assert_not_called()
+
+            with (
+                patch.object(gitcode_blob_scan, "SOURCE_MATCHER_VERSION", "v1-unicode-16.0.0"),
+                patch.object(gitcode_blob_scan, "_text", return_value=UpdatedUnicode(source)),
+                BlobScanner(path, [query, alias]) as scanner,
+            ):
+                api = Mock(return_value=payload)
+                result = scanner.scan(api, sha)
+                api.assert_called_once_with(f"git/blobs/{sha}")
+                self.assertEqual(result[query]["count"], 1)
+                self.assertEqual(result[alias]["count"], 1)
+                self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
+
+    def test_old_integer_schema_preserves_but_does_not_trust_unversioned_evidence(self):
+        sha, payload = blob(b"target_kernel")
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "legacy.sqlite3"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute(
+                    """CREATE TABLE blob_scan_evidence (
+                        sha TEXT NOT NULL, version INTEGER NOT NULL, query TEXT NOT NULL,
+                        match_count INTEGER NOT NULL, snippets TEXT NOT NULL, lfs_pointer INTEGER NOT NULL,
+                        PRIMARY KEY (sha, version, query)
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute("INSERT INTO blob_scan_evidence VALUES (?, 1, 'target_kernel', 0, '[]', 0)", (sha,))
+            with BlobScanner(path, ["target_kernel"]) as scanner:
+                api = Mock(return_value=payload)
+                self.assertEqual(scanner.scan(api, sha)["target_kernel"]["count"], 1)
+                api.assert_called_once_with(f"git/blobs/{sha}")
+            with closing(sqlite3.connect(path)) as connection:
+                self.assertCountEqual(
+                    connection.execute("SELECT version, match_count FROM blob_scan_evidence WHERE sha=?", (sha,)).fetchall(),
+                    [(1, 0), (gitcode_blob_scan.SOURCE_MATCHER_VERSION, 1)],
+                )
 
     def test_short_queries_and_unusable_filters_use_exact_search(self):
         for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(9000), "unseen_kernel"), (b"X" * 65_537, "unseen_kernel")):

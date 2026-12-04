@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from typing import Any
 from zlib import crc32
 
 _ALGORITHM_VERSION = 1
+SOURCE_MATCHER_VERSION = f"v{_ALGORITHM_VERSION}-unicode-{unicodedata.unidata_version}"
 _MAX_SNIPPETS = 5
 _SNIPPET_WIDTH = 240
 _CODECS = ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
@@ -42,8 +44,8 @@ class _BlobFilter:
     bitmap: bytes
     lfs_pointer: bool
 
-    def digest(self, sha: str) -> bytes:
-        fields = f"{_ALGORITHM_VERSION}:{_FILTER_VERSION}:{sha}:{self.mode}:{int(self.lfs_pointer)}"
+    def digest(self, sha: str, version: str) -> bytes:
+        fields = f"{version}:{sha}:{self.mode}:{int(self.lfs_pointer)}"
         return hashlib.sha256(fields.encode("ascii") + b"\0" + self.bitmap).digest()
 
     def _excludes_pattern(self, pattern: bytes) -> bool:
@@ -218,8 +220,9 @@ def _is_lfs_pointer(raw: bytes) -> bool:
 class BlobScanner:
     """Share a scanner across workers, then close it after all workers finish.
 
-    A disk cache stores results per Git object, stripped query and algorithm
-    version. A versioned object filter can rule out new aliases without a fetch.
+    A disk cache stores results per Git object, stripped query and matcher
+    version, including the Unicode data version used for case folding. A
+    versioned object filter can rule out new aliases without a fetch.
     Raw objects live only during a scan. Matches are Unicode-folded
     literals in supported text encodings, or ASCII-folded byte patterns in
     UTF-8/16/32 in other objects. A Git LFS pointer is scanned as tracked text.
@@ -230,6 +233,8 @@ class BlobScanner:
         if not self._queries:
             raise ValueError("at least one nonempty blob search query is required")
         self._query_set = set(self._queries)
+        self._matcher_version = SOURCE_MATCHER_VERSION
+        self._filter_version = f"v{_FILTER_VERSION}:{self._matcher_version}"
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path if path is not None else ":memory:", timeout=30, check_same_thread=False)
@@ -240,7 +245,7 @@ class BlobScanner:
             self._db.execute(
                 """CREATE TABLE IF NOT EXISTS blob_scan_evidence (
                     sha TEXT NOT NULL,
-                    version INTEGER NOT NULL,
+                    version TEXT NOT NULL,
                     query TEXT NOT NULL,
                     match_count INTEGER NOT NULL,
                     snippets TEXT NOT NULL,
@@ -251,7 +256,7 @@ class BlobScanner:
             self._db.execute(
                 """CREATE TABLE IF NOT EXISTS blob_scan_filters (
                     sha TEXT NOT NULL,
-                    version INTEGER NOT NULL,
+                    version TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     bitmap BLOB NOT NULL,
                     lfs_pointer INTEGER NOT NULL,
@@ -284,7 +289,7 @@ class BlobScanner:
     def _cached(self, sha: str) -> tuple[dict[str, dict[str, Any]], bool]:
         rows = self._db.execute(
             "SELECT query, match_count, snippets, lfs_pointer FROM blob_scan_evidence WHERE sha=? AND version=?",
-            (sha, _ALGORITHM_VERSION),
+            (sha, self._matcher_version),
         )
         evidence = {}
         lfs_pointer = False
@@ -297,7 +302,7 @@ class BlobScanner:
     def _cached_filter(self, sha: str) -> _BlobFilter | None:
         row = self._db.execute(
             "SELECT mode, bitmap, lfs_pointer, digest FROM blob_scan_filters WHERE sha=? AND version=?",
-            (sha, _FILTER_VERSION),
+            (sha, self._filter_version),
         ).fetchone()
         if row is None:
             return None
@@ -305,7 +310,7 @@ class BlobScanner:
         if mode not in ("text", "binary") or not isinstance(bitmap, bytes) or len(bitmap) not in {size for _, size in _FILTER_SIZES} or pointer not in (0, 1):
             return None
         filter_ = _BlobFilter(mode, bitmap, bool(pointer))
-        return filter_ if filter_.digest(sha) == digest else None
+        return filter_ if filter_.digest(sha, self._filter_version) == digest else None
 
     def scan(self, api: Callable[[str], Any], sha: str) -> dict[str, dict[str, Any]]:
         """Scan a GitBlob JSON response, or exact raw bytes from a pinned read."""
@@ -344,12 +349,12 @@ class BlobScanner:
             with self._lock, self._db:
                 self._db.executemany(
                     "INSERT OR IGNORE INTO blob_scan_evidence VALUES (?, ?, ?, ?, ?, ?)",
-                    ((sha, _ALGORITHM_VERSION, query, item["count"], json.dumps(item["snippets"]), pointer) for query, item in scanned.items()),
+                    ((sha, self._matcher_version, query, item["count"], json.dumps(item["snippets"]), pointer) for query, item in scanned.items()),
                 )
                 if filter_ is not None:
                     self._db.execute(
                         "INSERT OR REPLACE INTO blob_scan_filters VALUES (?, ?, ?, ?, ?, ?)",
-                        (sha, _FILTER_VERSION, filter_.mode, filter_.bitmap, filter_.lfs_pointer, filter_.digest(sha)),
+                        (sha, self._filter_version, filter_.mode, filter_.bitmap, filter_.lfs_pointer, filter_.digest(sha, self._filter_version)),
                     )
                 self._stats["lfs_pointer_scans"] += pointer
             return evidence | scanned
