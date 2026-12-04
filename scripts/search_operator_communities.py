@@ -13,16 +13,26 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from scripts.check_operator_acceptance import REPOSITORY_SEARCH_MODE, complete_query_audit
+    from scripts.gitcode_http import GitCodeRateLimiter
+except ModuleNotFoundError:
+    from check_operator_acceptance import REPOSITORY_SEARCH_MODE, complete_query_audit
+    from gitcode_http import GitCodeRateLimiter
 
 SOURCES = {
     "ascend": {"organization": "Ascend", "organization_url": "https://gitcode.com/Ascend"},
@@ -35,6 +45,8 @@ PAGE_SIZE = 100
 DETAIL_RESPONSE_LIMIT = 16 * 1024 * 1024
 SOURCE_SUFFIXES = {".asc", ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".md", ".py", ".rs", ".rst", ".txt"}
 CANARY_SUBDIRECTORIES = {"csrc", "docs", "examples", "include", "kernels", "op_kernel", "ops", "python", "src", "tests"}
+DEFAULT_REQUEST_INTERVAL = 1.0
+request_limiter = GitCodeRateLimiter(DEFAULT_REQUEST_INTERVAL)
 
 
 @dataclass(frozen=True)
@@ -55,7 +67,7 @@ def _request_json(url: str, timeout: int) -> tuple[Any, dict[str, str]]:
     request = urllib.request.Request(url, headers=headers)
     if detail_request and (token := os.getenv("GITCODE_TOKEN")):
         request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with request_limiter.open(request, timeout=timeout) as response:
         if detail_request:
             body = response.read(DETAIL_RESPONSE_LIMIT + 1)
             if len(body) > DETAIL_RESPONSE_LIMIT:
@@ -68,15 +80,18 @@ def _request_json(url: str, timeout: int) -> tuple[Any, dict[str, str]]:
 
 def enumerate_repositories(organization: str, timeout: int = 30) -> list[Repository]:
     repositories: list[Repository] = []
+    api_root = DETAIL_API_ROOT if os.getenv("GITCODE_TOKEN") else API_ROOT
     page = 1
+    returned_entries = 0
     expected_total: int | None = None
     while True:
         query = urllib.parse.urlencode({"page": page, "per_page": PAGE_SIZE, "type": "all"})
-        payload, headers = _request_json(f"{API_ROOT}/orgs/{organization}/repos?{query}", timeout)
+        payload, headers = _request_json(f"{api_root}/orgs/{organization}/repos?{query}", timeout)
         if not isinstance(payload, list):
             raise TypeError(f"unexpected repository response for {organization}: {type(payload).__name__}")
         if expected_total is None and headers.get("total_count"):
             expected_total = int(headers["total_count"])
+        returned_entries += len(payload)
         for item in payload:
             if item.get("private") or item.get("internal"):
                 continue
@@ -100,8 +115,8 @@ def enumerate_repositories(organization: str, timeout: int = 30) -> list[Reposit
         if not payload or len(payload) < PAGE_SIZE:
             break
         page += 1
-    if expected_total is not None and len(repositories) != expected_total:
-        raise RuntimeError(f"repository pagination incomplete for {organization}: expected {expected_total}, got {len(repositories)}")
+    if expected_total is not None and returned_entries != expected_total:
+        raise RuntimeError(f"repository pagination incomplete for {organization}: expected {expected_total}, got {returned_entries}")
     if len({repository.html_url.lower() for repository in repositories}) != len(repositories):
         raise RuntimeError(f"repository pagination returned duplicates for {organization}")
     return repositories
@@ -258,28 +273,59 @@ def _revision(value: Any) -> bool:
 def _index_canary(repository: Repository, head: str, timeout: int) -> dict[str, Any] | None:
     """Find a searchable token from a bounded HEAD file sample."""
 
+    def read_source(path: str, revision: str) -> tuple[str, str] | None:
+        encoded_path = urllib.parse.quote(path, safe="/")
+        blob = _repo_api(repository, f"contents/{encoded_path}?ref={revision}", timeout)
+        size = blob.get("size")
+        content = blob.get("content")
+        sha = blob.get("sha")
+        if blob.get("type") != "file" or blob.get("path") != path or blob.get("encoding") != "base64" or not isinstance(content, str) or type(size) is not int or not 0 < size <= 256_000 or not _revision(sha):
+            return None
+        try:
+            raw = base64.b64decode("".join(content.split()), validate=True)
+            source = raw.decode("utf-8")
+        except ValueError:
+            return None
+        return (source, sha) if len(raw) == size and "\x00" not in source else None
+
     def find_hit(entries: list[dict]) -> dict[str, Any] | None:
-        paths = [row["path"] for row in entries if row["type"] == "blob" and Path(row["path"]).suffix in SOURCE_SUFFIXES]
-        paths.sort(key=lambda path: (Path(path).suffix in {".md", ".rst", ".txt"}, path.count("/"), path))
-        for path in paths[:2]:
-            encoded_path = urllib.parse.quote(path, safe="/")
-            blob = _repo_api(repository, f"contents/{encoded_path}?ref={head}", timeout)
-            if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str) or blob.get("size", 0) > 256_000:
+        sources = [row for row in entries if row["type"] == "blob" and Path(row["path"]).suffix.lower() in SOURCE_SUFFIXES]
+        sources.sort(key=lambda row: (Path(row["path"]).suffix.lower() in {".md", ".rst", ".txt"}, row["path"].count("/"), row["path"]))
+        for entry in sources[:2]:
+            path = entry["path"]
+            head_source = read_source(path, head)
+            if head_source is None or head_source[1] != entry.get("sha"):
                 continue
-            source = base64.b64decode(blob["content"]).decode("utf-8", errors="replace")
-            tokens = set(re.findall(r"\b[A-Za-z][A-Za-z_0-9]{11,}\b", source))
-            for token in sorted(tokens, key=lambda word: ("_" not in word, -len(word), word))[:3]:
+            declared_names = re.findall(r"\b(?:def|class|func|fn)\s+([A-Za-z][A-Za-z_0-9]{8,47})\b", head_source[0])
+            tokens = re.findall(r"\b[A-Za-z][A-Za-z_0-9]{11,47}\b", head_source[0])
+            candidates = list(dict.fromkeys([*declared_names, *sorted(set(tokens), key=lambda word: ("_" not in word, -len(word), word))]))
+            for token in candidates[:3]:
                 audit = search_namespace(repository.organization, token, timeout, repository=repository)
+                if "search_results_filtered" in audit.get("issues", []):
+                    continue
                 for hit in audit["matches"]:
-                    if hit["path"] == path and hit["branch"] == repository.default_branch and _revision(hit["revision"]):
-                        return {"query": token, "path": path, "branch": hit["branch"], "revision": hit["revision"], "head_blob_sha": blob.get("sha")}
+                    revision = hit["revision"]
+                    if hit["repository"].casefold() != repository.html_url.casefold() or hit["path"] != path or hit["branch"] != repository.default_branch or not _revision(revision):
+                        continue
+                    indexed_source = head_source if revision == head else read_source(path, revision)
+                    if indexed_source is not None and re.search(rf"\b{re.escape(token)}\b", indexed_source[0]):
+                        return {
+                            "query": token,
+                            "path": path,
+                            "branch": hit["branch"],
+                            "revision": revision,
+                            "head_blob_sha": head_source[1],
+                            "index_blob_sha": indexed_source[1],
+                        }
         return None
 
     root = _repo_api(repository, f"git/trees/{head}?per_page=100&page=1", timeout)["tree"]
     if canary := find_hit(root):
         return canary
-    preferred_dirs = [row["path"] for row in root if row["type"] == "tree" and row["path"] in CANARY_SUBDIRECTORIES]
-    for directory in preferred_dirs[:2]:
+    directories = [row["path"] for row in root if row["type"] == "tree" and not row["path"].startswith(".")]
+    preferred_dirs = CANARY_SUBDIRECTORIES | {"op_plugin", "torch_npu", "kernel"}
+    directories.sort(key=lambda path: (path not in preferred_dirs, path in {"docs", "tests", "examples"}, path))
+    for directory in directories[:2]:
         params = urllib.parse.urlencode({"file_path": directory, "recursive": 1, "per_page": 30, "page": 1})
         subtree = _repo_api(repository, f"git/trees/{head}?{params}", timeout)["tree"]
         if canary := find_hit(subtree):
@@ -303,43 +349,115 @@ def _compare_head(repository: Repository, indexed: str, head: str, queries: list
 
     seen_paths: set[str] = set()
     matches = []
+    contents_reads = 0
+    contents_bytes = 0
+    binary_signatures = {
+        ".gif": (b"GIF87a", b"GIF89a"),
+        ".jpg": (b"\xff\xd8\xff",),
+        ".jpeg": (b"\xff\xd8\xff",),
+        ".pdf": (b"%PDF-",),
+        ".png": (b"\x89PNG\r\n\x1a\n",),
+        ".so": (b"\x7fELF",),
+        ".whl": (b"PK\x03\x04",),
+        ".zip": (b"PK\x03\x04", b"PK\x05\x06"),
+    }
+
+    def read_changed_file(path: str) -> str:
+        nonlocal contents_reads, contents_bytes
+        if contents_reads >= 16:
+            raise RuntimeError("GitCode compare exceeded the targeted HEAD contents read limit")
+        contents_reads += 1
+        encoded_path = urllib.parse.quote(path, safe="/")
+        blob = _repo_api(repository, f"contents/{encoded_path}?ref={head}", timeout)
+        size = blob.get("size")
+        if blob.get("type") != "file" or type(size) is not int or size < 0 or blob.get("path", path) != path:
+            raise RuntimeError(f"GitCode compare returned no pinned file metadata for {path}")
+        if size == 0 and not blob.get("content"):
+            return ""
+        contents_bytes += size
+        if contents_bytes > 4 * 1024 * 1024:
+            raise RuntimeError("GitCode compare exceeded the targeted HEAD contents byte limit")
+        content = blob.get("content")
+        if blob.get("encoding") != "base64" or not isinstance(content, str) or not _revision(blob.get("sha")) or blob.get("path") != path:
+            raise RuntimeError(f"GitCode compare returned no textual patch for nonempty file {path} and pinned contents were unverified")
+        try:
+            raw = base64.b64decode("".join(content.split()), validate=True)
+            if len(raw) != size:
+                raise ValueError("pinned file bytes do not match the reported size")
+            if raw.startswith(binary_signatures.get(Path(path).suffix.lower(), ())):
+                return ""
+            encoding = "utf-8-sig"
+            if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+                encoding = "utf-32"
+            elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                encoding = "utf-16"
+            source = raw.decode(encoding)
+            if "\x00" in source:
+                raise ValueError("pinned file contains unclassified binary bytes")
+        except ValueError as exc:
+            raise RuntimeError(f"GitCode compare pinned contents were unverified for {path}: {exc}") from exc
+        return source
+
+    query_terms = {query: query.casefold() for query in queries}
     for item in payload["files"]:
         path = item.get("filename")
-        if not isinstance(path, str) or not path or path in seen_paths or item.get("truncated") is not False:
+        if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")) or path in seen_paths:
             raise RuntimeError("GitCode compare returned an incomplete or repeated changed file")
         seen_paths.add(path)
         if item.get("status") in {"deleted", "removed"}:
             continue
         patch = item.get("patch")
-        if not isinstance(patch, str) or not patch.strip():
-            if item.get("additions") != 0 or item.get("deletions") != 0:
-                raise RuntimeError(f"GitCode compare returned no textual patch for {path}")
-            encoded_path = urllib.parse.quote(path, safe="/")
-            blob = _repo_api(repository, f"contents/{encoded_path}?ref={head}", timeout)
-            if blob.get("type") != "file" or blob.get("size") != 0:
-                raise RuntimeError(f"GitCode compare returned no textual patch for nonempty file {path}")
-            patch = ""
+        if item.get("truncated") is not False or not isinstance(patch, str) or not patch.strip() or patch.startswith("Binary files "):
+            changed_lines = enumerate(read_changed_file(path).splitlines(), start=1)
+        else:
+            candidates = []
+            removed_lines = 0
+            line_number = None
+            old_remaining = new_remaining = 0
+            for line in patch.splitlines():
+                if line.startswith("@@"):
+                    match = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+                    if match is None or old_remaining or new_remaining:
+                        raise RuntimeError(f"GitCode compare patch line counts disagree for {path}")
+                    old_remaining = int(match[1]) if match[1] is not None else 1
+                    line_number = int(match[2])
+                    new_remaining = int(match[3]) if match[3] is not None else 1
+                elif line_number is None or line == r"\ No newline at end of file":
+                    continue
+                elif line.startswith((" ", "+")):
+                    if line.startswith("+"):
+                        candidates.append((line_number, line[1:]))
+                    else:
+                        old_remaining -= 1
+                    new_remaining -= 1
+                    line_number += 1
+                elif line.startswith("-"):
+                    old_remaining -= 1
+                    removed_lines += 1
+                else:
+                    raise RuntimeError(f"GitCode compare returned an unrecognized patch line for {path}")
+                if old_remaining < 0 or new_remaining < 0:
+                    raise RuntimeError(f"GitCode compare patch line counts disagree for {path}")
+            if line_number is None:
+                raise RuntimeError(f"GitCode compare returned an unrecognized patch for {path}")
+            if old_remaining or new_remaining or item.get("additions", len(candidates)) != len(candidates) or item.get("deletions", removed_lines) != removed_lines:
+                raise RuntimeError(f"GitCode compare patch line counts disagree for {path}")
+            changed_lines = iter(candidates)
 
-        added_lines = []
-        removed_lines = 0
-        line_number = None
-        for line in patch.splitlines():
-            if match := re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line):
-                line_number = int(match[1])
-            elif line_number is not None and line.startswith((" ", "+")):
-                if line.startswith("+"):
-                    added_lines.append({"line": line_number, "content": line[1:]})
-                line_number += 1
-            elif line_number is not None and line.startswith("-"):
-                removed_lines += 1
-        if patch and line_number is None:
-            raise RuntimeError(f"GitCode compare returned an unrecognized patch for {path}")
-        if item.get("additions", len(added_lines)) != len(added_lines) or item.get("deletions", removed_lines) != removed_lines:
-            raise RuntimeError(f"GitCode compare patch line counts disagree for {path}")
-
-        for query in queries:
-            snippets = [row for row in added_lines if query.casefold() in row["content"].casefold()]
-            if snippets or query.casefold() in path.casefold():
+        found: dict[str, int] = dict.fromkeys(query_terms, 0)
+        samples: dict[str, list[dict[str, Any]]] = {query: [] for query in query_terms}
+        for line, content in changed_lines:
+            folded = content.casefold()
+            for query, term in query_terms.items():
+                offset = folded.find(term)
+                if offset >= 0:
+                    found[query] += 1
+                    if len(samples[query]) < 5:
+                        start = max(0, offset - 500)
+                        samples[query].append({"line": line, "content": content[start : start + 2000]})
+        for query, term in query_terms.items():
+            snippets = samples[query]
+            if snippets or term in path.casefold():
                 suffix = f"#L{snippets[0]['line']}" if snippets else ""
                 matches.append(
                     {
@@ -348,17 +466,26 @@ def _compare_head(repository: Repository, indexed: str, head: str, queries: list
                         "path": path,
                         "branch": repository.default_branch,
                         "revision": head,
-                        "match_count": len(snippets) or 1,
+                        "match_count": found[query] or 1,
                         "evidence_truncated": False,
                         "snippets": snippets,
                         "url": f"{repository.html_url}/blob/{head}/{urllib.parse.quote(path, safe='/')}{suffix}",
                         "evidence_source": "head_delta",
                     }
                 )
-    return {"required": True, "complete": True, "files_examined": len(seen_paths), "matches": matches}
+    return {"required": True, "complete": True, "evidence_version": 2, "files_examined": len(seen_paths), "pinned_contents_reads": contents_reads, "matches": matches}
 
 
-def _audit_repository(repository: Repository, queries: list[str], timeout: int) -> tuple[dict, list[dict], list[dict]]:
+def _default_branch_head(repository: Repository, timeout: int) -> str:
+    branch = urllib.parse.quote(repository.default_branch, safe="")
+    branch_data = _repo_api(repository, f"branches/{branch}", timeout)
+    head = (branch_data.get("commit") or {}).get("id")
+    if branch_data.get("name") != repository.default_branch or branch_data.get("default") is not True or not _revision(head):
+        raise RuntimeError("GitCode default branch HEAD was not verified")
+    return head
+
+
+def _audit_repository(repository: Repository, queries: list[str], timeout: int, cached: tuple[dict, list[dict]] | None = None) -> tuple[dict, list[dict], list[dict]]:
     row = {
         "repository": repository.html_url,
         "default_branch": repository.default_branch,
@@ -368,6 +495,15 @@ def _audit_repository(repository: Repository, queries: list[str], timeout: int) 
     }
     audits = []
     errors = []
+    try:
+        head = _default_branch_head(repository, timeout)
+        row["head_revision"] = head
+    except Exception as exc:  # noqa: BLE001 - keep candidate evidence even when HEAD cannot be confirmed
+        head = None
+        errors.append({"repository": repository.html_url, "error": str(exc)})
+    if cached and head == cached[0]["head_revision"]:
+        return {**cached[0], "resumed": True}, cached[1], []
+
     for query in queries:
         try:
             audits.append(search_namespace(repository.organization, query, timeout, repository=repository))
@@ -376,29 +512,24 @@ def _audit_repository(repository: Repository, queries: list[str], timeout: int) 
 
     delta = {"required": None, "complete": False, "files_examined": 0, "matches": []}
     try:
-        branch = urllib.parse.quote(repository.default_branch, safe="")
-        branch_data = _repo_api(repository, f"branches/{branch}", timeout)
-        head = (branch_data.get("commit") or {}).get("id")
-        if branch_data.get("name") != repository.default_branch or branch_data.get("default") is not True or not _revision(head):
-            raise RuntimeError("GitCode default branch HEAD was not verified")
-        row["head_revision"] = head
-
         hits = [hit for audit in audits for hit in audit["matches"]]
         if any(hit["branch"] != repository.default_branch or not _revision(hit["revision"]) for hit in hits):
             raise RuntimeError("query results did not consistently identify the default branch")
         revisions = {hit["revision"] for hit in hits}
-        if not revisions:
+        if not revisions and head is not None:
             canary = _index_canary(repository, head, timeout)
             if canary is None:
                 raise RuntimeError("no exact default-branch hit verified the index revision")
             row["index_canary"] = canary
             revisions.add(canary["revision"])
-        if len(revisions) != 1:
+        if len(revisions) > 1:
             raise RuntimeError("index revision changed across repository query results")
-        indexed = revisions.pop()
-        row["index_revision"] = indexed
-        delta["required"] = indexed != head
-        delta = _compare_head(repository, indexed, head, queries, timeout)
+        if revisions:
+            indexed = revisions.pop()
+            row["index_revision"] = indexed
+            if head is not None:
+                delta["required"] = indexed != head
+                delta = _compare_head(repository, indexed, head, queries, timeout)
     except Exception as exc:  # noqa: BLE001 - report incomplete proof without losing search hits
         errors.append({"repository": repository.html_url, "error": str(exc)})
 
@@ -414,12 +545,116 @@ def _audit_repository(repository: Repository, queries: list[str], timeout: int) 
     return row, audits, errors
 
 
-def _build_repository_report(args: argparse.Namespace, queries: list[str], repositories: list[Repository], sources: list[dict], enumeration_errors: list[dict]) -> dict[str, Any]:
+def _scoped_matches(matches: Any, row: dict, query: str, revision: str) -> bool:
+    return isinstance(matches, list) and all(
+        isinstance(hit, dict)
+        and isinstance(hit.get("repository"), str)
+        and hit["repository"].casefold() == row["repository"].casefold()
+        and hit.get("branch") == row["default_branch"]
+        and hit.get("query") == query
+        and hit.get("revision") == revision
+        and hit.get("evidence_truncated") is False
+        and all(isinstance(hit.get(key), str) and hit[key] for key in ("path", "url"))
+        and type(hit.get("match_count")) is int
+        and hit["match_count"] >= 0
+        for hit in matches
+    )
+
+
+def _reusable_query(audit: dict, row: dict) -> bool:
+    head, indexed = row["head_revision"], row["index_revision"]
+    delta = audit.get("head_delta")
+    return (
+        complete_query_audit(audit)
+        and audit.get("issues") == []
+        and audit.get("head_revision") == head
+        and audit.get("index_revision") == indexed
+        and _scoped_matches(audit.get("matches"), row, audit["query"], indexed)
+        and len(audit["matches"]) == audit["results_fetched"]
+        and isinstance(delta, dict)
+        and delta.get("required") is (head != indexed)
+        and delta.get("complete") is True
+        and (head == indexed or delta.get("evidence_version") == 2)
+        and _scoped_matches(delta.get("matches"), row, audit["query"], head)
+    )
+
+
+def _load_resume_report(path: Path, operator: str, queries: list[str]) -> dict[str, tuple[dict, list[dict]]]:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(report, dict)
+        or report.get("contract_version") != 1
+        or report.get("search_mode") != REPOSITORY_SEARCH_MODE
+        or report.get("search_endpoint") != CODE_SEARCH_URL
+        or report.get("downloaded_repositories") is not False
+        or report.get("operator") != operator
+        or not isinstance(report.get("queries"), list)
+        or not all(isinstance(query, str) for query in report["queries"])
+        or sorted(report["queries"]) != sorted(queries)
+    ):
+        raise ValueError("resume report must use the same operator, queries and repository search contract")
+    for key in ("repositories", "query_audits", "search_errors"):
+        if not isinstance(report.get(key), list) or not all(isinstance(item, dict) and isinstance(item.get("repository"), str) for item in report[key]):
+            raise ValueError(f"resume report has invalid {key}")
+
+    row_counts = Counter(row["repository"].casefold() for row in report["repositories"])
+    audits_by_repo = defaultdict(list)
+    for audit in report["query_audits"]:
+        audits_by_repo[audit["repository"]].append(audit)
+    failed = {error["repository"].casefold() for error in report["search_errors"]}
+    cached = {}
+    for row in report["repositories"]:
+        url = row["repository"]
+        audits = audits_by_repo[url]
+        if (
+            row_counts[url.casefold()] != 1
+            or url.casefold() in failed
+            or row.get("status") != "covered_by_repository_search"
+            or not isinstance(row.get("default_branch"), str)
+            or not _revision(row.get("head_revision"))
+            or not _revision(row.get("index_revision"))
+            or len(audits) != len(queries)
+            or not all(isinstance(audit.get("query"), str) for audit in audits)
+            or {audit["query"] for audit in audits} != set(queries)
+            or not all(_reusable_query(audit, row) for audit in audits)
+        ):
+            continue
+        if not any(audit["matches"] for audit in audits):
+            canary = row.get("index_canary")
+            if (
+                not isinstance(canary, dict)
+                or canary.get("branch") != row["default_branch"]
+                or canary.get("revision") != row["index_revision"]
+                or not all(isinstance(canary.get(key), str) and bool(canary[key].strip()) for key in ("query", "path"))
+                or not _revision(canary.get("head_blob_sha"))
+                or (row["head_revision"] != row["index_revision"] and not _revision(canary.get("index_blob_sha")))
+            ):
+                continue
+        cached[url] = (row, audits)
+    return cached
+
+
+def _build_repository_report(
+    args: argparse.Namespace,
+    queries: list[str],
+    repositories: list[Repository],
+    sources: list[dict],
+    enumeration_errors: list[dict],
+    cached: dict[str, tuple[dict, list[dict]]] | None = None,
+) -> dict[str, Any]:
     rows = []
     audits = []
     errors = []
+    cached = cached or {}
+
+    def audit(repo: Repository) -> tuple[dict, list[dict], list[dict]]:
+        proof = cached.get(repo.html_url)
+        if proof and (proof[0]["default_branch"] != repo.default_branch or any(item.get("organization") != repo.organization for item in proof[1])):
+            proof = None
+        return _audit_repository(repo, queries, args.timeout, proof)
+
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        for row, repo_audits, repo_errors in executor.map(lambda repo: _audit_repository(repo, queries, args.timeout), repositories):
+        for row, repo_audits, repo_errors in executor.map(audit, repositories):
             rows.append(row)
             audits.extend(repo_audits)
             errors.extend(repo_errors)
@@ -431,7 +666,7 @@ def _build_repository_report(args: argparse.Namespace, queries: list[str], repos
         "operator": args.operator,
         "queries": queries,
         "searched_at": datetime.now(timezone.utc).isoformat(),
-        "search_mode": "gitcode_repository_code_search",
+        "search_mode": REPOSITORY_SEARCH_MODE,
         "search_endpoint": CODE_SEARCH_URL,
         "downloaded_repositories": False,
         "sources": sources,
@@ -443,6 +678,7 @@ def _build_repository_report(args: argparse.Namespace, queries: list[str], repos
         "repository_query_coverage_verified": complete,
         "repositories_expected": len(rows),
         "repositories_scanned": covered,
+        "repositories_reused": sum(row.get("resumed") is True for row in rows),
         "repositories_with_matches": len({match["repository"].casefold() for match in matches}),
         "repositories_failed": len(rows) - covered,
         "total_matches": sum(match["match_count"] for match in matches),
@@ -457,6 +693,11 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
     queries = list(dict.fromkeys(query.strip() for query in args.query if query.strip()))
     if not queries:
         raise ValueError("at least one non-empty --query is required")
+    verify = getattr(args, "verify_repositories", False)
+    resume_path = getattr(args, "resume_report", None)
+    if resume_path and not verify:
+        raise ValueError("--resume-report requires --verify-repositories")
+    cached = _load_resume_report(resume_path, args.operator, queries) if resume_path else None
 
     all_repositories: list[Repository] = []
     enumeration_errors: list[dict[str, str]] = []
@@ -478,8 +719,8 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - enumeration failures invalidate a negative result
             enumeration_errors.append({"organization": organization, "error": str(exc)})
 
-    if getattr(args, "verify_repositories", False):
-        return _build_repository_report(args, queries, all_repositories, source_summaries, enumeration_errors)
+    if verify:
+        return _build_repository_report(args, queries, all_repositories, source_summaries, enumeration_errors, cached)
 
     audits: list[dict[str, Any]] = []
     search_errors: list[dict[str, str]] = []
@@ -549,21 +790,41 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
+    global request_limiter
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--operator", required=True, help="Canonical operator name")
     parser.add_argument("--query", action="append", required=True, help="Literal query; repeat for aliases")
     parser.add_argument("--output", type=Path, required=True, help="Audit JSON output path")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent server-side searches")
     parser.add_argument("--timeout", type=int, default=30, help="Per API request timeout in seconds")
+    parser.add_argument("--request-interval", type=float, default=DEFAULT_REQUEST_INTERVAL, help="Minimum seconds between request starts to the same GitCode host")
     parser.add_argument("--verify-repositories", action="store_true", help="Search each repository, verify the indexed default branch revision, and check the HEAD delta")
+    parser.add_argument("--resume-report", type=Path, help="Reuse complete repository audits from this report after verifying their default branch HEADs")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
-    report = build_report(args)
+    if not math.isfinite(args.request_interval) or args.request_interval < 0:
+        parser.error("--request-interval must be finite and nonnegative")
+    request_limiter = GitCodeRateLimiter(args.request_interval)
+    try:
+        report = build_report(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent, delete=False) as output:
+            temporary_path = Path(output.name)
+            json.dump(report, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        temporary_path.replace(args.output)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     print(
         f"[operator-search] enumerated={report['repositories_expected']} "
+        f"reused={report.get('repositories_reused', 0)} failed={report['repositories_failed']} "
         f"matching_repositories={report['repositories_with_matches']} matches={report['total_matches']} "
         f"queries_complete={report['queries_complete']} repository_index_coverage=unverified "
         f"repository_queries_verified={report.get('repository_query_coverage_verified', False)} "

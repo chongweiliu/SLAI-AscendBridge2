@@ -26,7 +26,7 @@ def _positive_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
-def _complete_query_audit(item: Any) -> bool:
+def complete_query_audit(item: Any) -> bool:
     if not isinstance(item, dict):
         return False
     pages_expected = item.get("pages_expected")
@@ -37,11 +37,13 @@ def _complete_query_audit(item: Any) -> bool:
         item.get("complete") is True
         and item.get("is_truncated") is False
         and item.get("evidence_truncated") is False
-        and isinstance(pages_expected, int)
+        and type(pages_expected) is int
         and pages_expected >= 0
+        and type(pages_fetched) is int
         and pages_fetched == max(1, pages_expected)
-        and isinstance(results_expected, int)
+        and type(results_expected) is int
         and results_expected >= 0
+        and type(results_fetched) is int
         and results_fetched == results_expected
     )
 
@@ -116,7 +118,7 @@ def validate_community_report(report: dict, *, require_scoped: bool = False) -> 
     expected_audits = {(scope, query) for scope in scopes for query in queries}
     if actual != expected_audits or len(query_audits) != len(expected_audits):
         errors.append("community search report does not audit every source/query pair")
-    if any(not _complete_query_audit(item) for item in query_audits):
+    if any(not complete_query_audit(item) for item in query_audits):
         errors.append(f"community {'repository' if scoped else 'namespace'} search is incomplete or truncated")
 
     if scoped:

@@ -64,6 +64,10 @@ python scripts/search_operator_communities.py \
 
 默认搜索用于快速获取候选。`--verify-repositories` 枚举 [Ascend](https://gitcode.com/Ascend) 和 [CANN](https://gitcode.com/cann) 的公开仓库，按仓库和关键词逐一查询并检查默认分支版本。索引滞后时，检查固定版本之间可完整读取的差异。报告保留无法确认的仓库，查询、索引版本或差异不全时停止自研。命中候选仍可独立复核。搜索使用 GitCode 服务端 API，禁止下载仓库。逐仓查询完整仅覆盖声明的关键词和服务端索引范围。
 
+如已配置进程级 `GITCODE_TOKEN`，仓库清单和版本查询走 GitCode 授权的 OpenAPI，代码搜索仍走独立的索引接口。默认同一主机每秒至多启动一次请求，多个 worker 共用间隔。HTTP 429 按 `Retry-After` 退避，服务端未给出有效时间时使用指数退避。较长的冷却会记入本轮审计，待配额恢复后续跑。
+
+续跑时保留相同的 `--operator` 和 `--query` 参数，加上 `--resume-report <上轮报告>`，并把 `--output` 指向本轮报告。脚本重新枚举仓库、核对默认分支 HEAD，只复用版本一致且证据完整的记录。结果的 `repositories_reused` 记录复用数量。缺失或截断的单文件补丁可以在比较清单完整时，按固定 HEAD 读取相关文件补证。
+
 进入自研前先校验搜索报告。
 
 ```bash

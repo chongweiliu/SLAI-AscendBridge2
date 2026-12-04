@@ -1,5 +1,8 @@
+import json
 import unittest
 from argparse import Namespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -30,6 +33,16 @@ def hit(repo, name):
 
 
 class OperatorCommunitySearchTests(unittest.TestCase):
+    def test_authenticated_inventory_uses_official_endpoint_and_filters_private_repos(self):
+        public = {"path": "public", "html_url": "https://gitcode.com/cann/public", "default_branch": "main"}
+        with (
+            patch.dict(search.os.environ, {"GITCODE_TOKEN": "unit-test-placeholder"}),
+            patch.object(search, "_request_json", return_value=([public, {"private": True}], {"total_count": "2"})) as request,
+        ):
+            repositories = search.enumerate_repositories("cann")
+        self.assertTrue(request.call_args.args[0].startswith(f"{search.DETAIL_API_ROOT}/orgs/cann/repos?"))
+        self.assertEqual(repositories, [search.Repository("cann", "public", public["html_url"], "main")])
+
     def test_early_has_more_keeps_candidates_from_advertised_page(self):
         responses = [
             search_page(1, [hit("cann/a", "a.cpp")], total=2, page_count=2),
@@ -181,6 +194,76 @@ class OperatorCommunitySearchTests(unittest.TestCase):
         self.assertTrue(errors)
         self.assertFalse(audits[0]["head_delta"]["complete"])
         self.assertEqual(audits[0]["matches"][0]["path"], "original.cpp")
+
+    def test_resume_rechecks_head_and_refreshes_changed_or_unproven_repositories(self):
+        head, changed_head = "a" * 40, "b" * 40
+        repositories = [search.Repository("cann", name, f"https://gitcode.com/cann/{name}", "master") for name in ("same", "changed", "pending", "malformed")]
+        args = Namespace(operator="op", query=["op"], timeout=5, workers=1, verify_repositories=True)
+        revisions = {repo.path: head for repo in repositories}
+
+        def query(organization, term, timeout, *, repository):
+            match = search._normalize_match(hit(f"{organization}/{repository.path}", "op.cpp") | {"commit_id": revisions[repository.path]}, term)
+            return {
+                "organization": organization,
+                "query": term,
+                "pages_expected": 1,
+                "pages_fetched": 1,
+                "results_expected": 1,
+                "results_fetched": 1,
+                "is_truncated": False,
+                "evidence_truncated": False,
+                "issues": [],
+                "complete": True,
+                "matches": [match],
+            }
+
+        with (
+            patch.object(search, "_default_branch_head", return_value=head),
+            patch.object(search, "search_namespace", side_effect=query),
+        ):
+            prior = search._build_repository_report(args, ["op"], repositories, [], [])
+        prior["repositories"][2]["status"] = "search_incomplete"
+        prior["query_audits"][3]["head_delta"]["complete"] = False
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prior.json"
+            path.write_text(json.dumps(prior), encoding="utf-8")
+            cached = search._load_resume_report(path, "op", ["op"])
+            with self.assertRaisesRegex(ValueError, "same operator, queries"):
+                search._load_resume_report(path, "op", ["other"])
+
+        self.assertEqual(set(cached), {repository.html_url for repository in repositories[:2]})
+        revisions["changed"] = changed_head
+        with (
+            patch.object(search, "_default_branch_head", side_effect=lambda repo, timeout: revisions[repo.path]) as recheck,
+            patch.object(search, "search_namespace", side_effect=query) as fresh,
+        ):
+            report = search._build_repository_report(args, ["op"], repositories, [], [], cached)
+
+        self.assertTrue(report["complete"])
+        self.assertEqual(recheck.call_count, 4)
+        self.assertEqual([call.kwargs["repository"].path for call in fresh.call_args_list], ["changed", "pending", "malformed"])
+        self.assertEqual(report["repositories_reused"], 1)
+        self.assertEqual(report["repositories"][1]["head_revision"], changed_head)
+        self.assertEqual(len(report["matches"]), 4)
+
+    def test_resume_ignores_canary_without_pinned_file_evidence(self):
+        repo = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
+        head = "a" * 40
+        args = Namespace(operator="op", query=["op"], timeout=5, workers=1, verify_repositories=True)
+        canary = {"branch": "master", "revision": head}
+        with (
+            patch.object(search, "_default_branch_head", return_value=head),
+            patch.object(search, "_request_json", return_value=search_page(1, [], total=0, page_count=0)),
+            patch.object(search, "_index_canary", return_value=canary),
+        ):
+            prior = search._build_repository_report(args, ["op"], [repo], [], [])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prior.json"
+            path.write_text(json.dumps(prior), encoding="utf-8")
+            self.assertEqual(search._load_resume_report(path, "op", ["op"]), {})
+            canary.update(query="searchable_name", path="op.cpp", head_blob_sha="c" * 40)
+            path.write_text(json.dumps(prior), encoding="utf-8")
+            self.assertIn(repo.html_url, search._load_resume_report(path, "op", ["op"]))
 
     def test_empty_changed_file_requires_head_blob_proof(self):
         repository = search.Repository("cann", "a", "https://gitcode.com/cann/a", "master")
