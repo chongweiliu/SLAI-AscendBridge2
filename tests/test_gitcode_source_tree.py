@@ -1,6 +1,11 @@
 import hashlib
+import sqlite3
+import tempfile
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 
 from scripts import gitcode_source_tree as tree
 
@@ -140,6 +145,102 @@ class GitCodeSourceTreeTests(unittest.TestCase):
         self.assertEqual(tree.list_source_blobs(api, head_sha256), [])
         with self.assertRaises(ValueError):
             tree.list_source_blobs(api, "master")
+
+
+class SourceTreeCacheTests(unittest.TestCase):
+    def test_cache_persists_and_same_pinned_head_uses_no_api(self):
+        file = entry("operator.cpp", BLOB)
+        root = tree_id(file)
+        original = FakeRepository(HEAD, root, {root: [file]})
+        reopened = FakeRepository(HEAD, root, {})
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "trees.sqlite"
+            with tree.SourceTreeCache(cache_path) as cache:
+                self.assertEqual(tree.list_source_blobs(original, HEAD, cache=cache), [("operator.cpp", BLOB)])
+                self.assertEqual(cache.stats()["root_fetches"], 1)
+                self.assertEqual(cache.stats()["tree_fetches"], 1)
+            with tree.SourceTreeCache(cache_path) as cache:
+                self.assertEqual(tree.list_source_blobs(reopened, HEAD, cache=cache), [("operator.cpp", BLOB)])
+                self.assertEqual(cache.stats()["root_cache_hits"], 1)
+                self.assertEqual(cache.stats()["tree_cache_hits"], 1)
+
+        self.assertEqual(reopened.requests, [])
+
+    def test_changed_head_loads_new_root_and_reuses_unchanged_subtree(self):
+        unchanged = entry("unchanged.cpp", BLOB)
+        child = tree_id(unchanged)
+        directory = entry("src", child, "040000", "tree")
+        original_file = entry("operator.cpp", BLOB)
+        changed_file = entry("operator.cpp", LINK)
+        added_file = entry("new.cpp", LINK)
+        original_root = tree_id(original_file, directory)
+        new_root = tree_id(added_file, changed_file, directory)
+        new_head = "f" * 40
+        original = FakeRepository(HEAD, original_root, {original_root: [original_file, directory], child: [unchanged]})
+        updated = FakeRepository(new_head, new_root, {new_root: [directory, changed_file, added_file]})
+
+        with tempfile.TemporaryDirectory() as directory_name:
+            cache_path = Path(directory_name) / "trees.sqlite"
+            with tree.SourceTreeCache(cache_path) as cache:
+                tree.list_source_blobs(original, HEAD, cache=cache)
+            with tree.SourceTreeCache(cache_path) as cache:
+                picks = tree.list_source_blobs(updated, new_head, cache=cache)
+                self.assertEqual(picks, [("new.cpp", LINK), ("operator.cpp", LINK), ("src/unchanged.cpp", BLOB)])
+                self.assertEqual(cache.stats()["root_fetches"], 1)
+                self.assertEqual(cache.stats()["tree_fetches"], 1)
+                self.assertEqual(cache.stats()["tree_cache_hits"], 1)
+
+        self.assertEqual(updated.requests, [f"compare/{new_head}...{new_head}?straight=true", f"git/trees/{new_root}?page=1&per_page=100"])
+
+    def test_invalid_cached_binding_and_tree_are_rebuilt_from_api(self):
+        file = entry("operator.cpp", BLOB)
+        root = tree_id(file)
+        original = FakeRepository(HEAD, root, {root: [file]})
+        after_damage = FakeRepository(HEAD, root, {root: [file]})
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "trees.sqlite"
+            with tree.SourceTreeCache(cache_path) as cache:
+                tree.list_source_blobs(original, HEAD, cache=cache)
+            with closing(sqlite3.connect(cache_path)) as db, db:
+                db.execute("UPDATE source_tree_roots SET root = ? WHERE head = ?", ("a" * 40, HEAD))
+                db.execute("UPDATE source_tree_objects SET entries = '[]' WHERE tree_id = ?", (root,))
+            with tree.SourceTreeCache(cache_path) as cache:
+                self.assertEqual(tree.list_source_blobs(after_damage, HEAD, cache=cache), [("operator.cpp", BLOB)])
+                self.assertEqual(cache.stats()["root_cache_hits"], 0)
+                self.assertEqual(cache.stats()["tree_cache_hits"], 0)
+            with tree.SourceTreeCache(cache_path) as cache:
+                self.assertEqual(tree.list_source_blobs(FakeRepository(HEAD, root, {}), HEAD, cache=cache), [("operator.cpp", BLOB)])
+
+        self.assertEqual(after_damage.requests, [f"compare/{HEAD}...{HEAD}?straight=true", f"git/trees/{root}?page=1&per_page=100"])
+
+    def test_single_sqlite_cache_can_be_shared_by_workers(self):
+        file = entry("operator.cpp", BLOB)
+        root = tree_id(file)
+        results = []
+        with tree.SourceTreeCache(None) as cache, ThreadPoolExecutor(max_workers=5) as executor:
+            for head in [str(index) * 40 for index in range(8)]:
+                api = FakeRepository(head, root, {root: [file]})
+                results.append(executor.submit(tree.list_source_blobs, api, head, cache=cache))
+            self.assertEqual([result.result() for result in results], [[("operator.cpp", BLOB)]] * 8)
+            self.assertFalse(cache.stats()["persistent"])
+            reopened = FakeRepository(HEAD, root, {})
+            self.assertEqual(tree.list_source_blobs(reopened, HEAD, cache=cache), [("operator.cpp", BLOB)])
+            self.assertEqual(reopened.requests, [])
+
+    def test_invalid_cache_file_keeps_existing_file_and_uses_memory(self):
+        file = entry("operator.cpp", BLOB)
+        root = tree_id(file)
+        api = FakeRepository(HEAD, root, {root: [file]})
+        invalid_database = b"corrupt SQLite file"
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "trees.sqlite"
+            cache_path.write_bytes(invalid_database)
+            with self.assertWarnsRegex(RuntimeWarning, "Using a temporary cache"), tree.SourceTreeCache(cache_path) as cache:
+                self.assertFalse(cache.stats()["persistent"])
+                self.assertEqual(tree.list_source_blobs(api, HEAD, cache=cache), [("operator.cpp", BLOB)])
+            self.assertEqual(cache_path.read_bytes(), invalid_database)
 
 
 if __name__ == "__main__":

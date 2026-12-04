@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import sqlite3
+import threading
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 PAGE_SIZE = 100
@@ -21,6 +26,128 @@ class TreeEntry:
 
 def _is_object_id(value: Any, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def _binding_checksum(head: str, root: str) -> str:
+    return hashlib.sha256(f"gitcode-commit-root\0{head}\0{root}".encode("ascii")).hexdigest()
+
+
+class SourceTreeCache:
+    """Reuse immutable, previously verified Git object metadata.
+
+    Select the current repository HEAD before consulting this cache. The root
+    checksum detects damaged bindings, and cached tree entries must reproduce
+    their Git object hash on each read. No source blob bytes are stored here.
+    """
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self._lock = threading.Lock()
+        self._connection: sqlite3.Connection | None = None
+        self._persistent = False
+        self._counters = dict.fromkeys(("root_cache_hits", "tree_cache_hits", "root_fetches", "tree_fetches", "verified_tree_map_hits"), 0)
+
+    def stats(self) -> dict[str, int | bool]:
+        """Return cache hits and resolution attempts since construction."""
+        with self._lock:
+            return {**self._counters, "persistent": self._persistent}
+
+    def _count(self, name: str) -> None:
+        with self._lock:
+            self._counters[name] += 1
+
+    @staticmethod
+    def _open(path: Path | None) -> sqlite3.Connection:
+        db = sqlite3.connect(path if path is not None else ":memory:", timeout=30, check_same_thread=False)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS source_tree_roots (head TEXT PRIMARY KEY, root TEXT NOT NULL, checksum TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS source_tree_objects (tree_id TEXT PRIMARY KEY, entries TEXT NOT NULL)")
+                db.execute("SELECT head, root, checksum FROM source_tree_roots LIMIT 0")
+                db.execute("SELECT tree_id, entries FROM source_tree_objects LIMIT 0")
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
+
+    def __enter__(self) -> SourceTreeCache:
+        with self._lock:
+            if self._connection is not None:
+                raise RuntimeError("the GitCode tree cache is already open")
+            try:
+                if self.path is not None:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._connection = self._open(self.path)
+                self._persistent = self.path is not None
+            except (OSError, sqlite3.Error) as exc:
+                if self.path is None:
+                    raise
+                self._use_memory(exc)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+    def _use_memory(self, exc: Exception) -> None:
+        warnings.warn(f"Could not use GitCode tree cache {self.path!s}. Using a temporary cache: {exc}", RuntimeWarning, stacklevel=3)
+        if self._connection is not None:
+            self._connection.close()
+        self._connection = self._open(None)
+        self._persistent = False
+
+    def _execute(self, sql: str, params: tuple) -> tuple | None:
+        with self._lock:
+            db = self._connection
+            if db is None:
+                raise RuntimeError("open SourceTreeCache as a context manager before use")
+            try:
+                with db:
+                    return db.execute(sql, params).fetchone()
+            except sqlite3.Error as exc:
+                if not self._persistent:
+                    raise
+                self._use_memory(exc)
+                db = self._connection
+                assert db is not None
+                with db:
+                    return db.execute(sql, params).fetchone()
+
+    def _get_root(self, head: str) -> str | None:
+        row = self._execute("SELECT root, checksum FROM source_tree_roots WHERE head = ?", (head,))
+        if row is None:
+            return None
+        root, checksum = row
+        if _is_object_id(root, len(head)) and checksum == _binding_checksum(head, root):
+            self._count("root_cache_hits")
+            return root
+        self._execute("DELETE FROM source_tree_roots WHERE head = ? AND root = ? AND checksum = ?", (head, root, checksum))
+        return None
+
+    def _put_root(self, head: str, root: str) -> None:
+        self._execute("INSERT OR REPLACE INTO source_tree_roots VALUES (?, ?, ?)", (head, root, _binding_checksum(head, root)))
+
+    def _get_tree(self, tree_id: str) -> list[TreeEntry] | None:
+        row = self._execute("SELECT entries FROM source_tree_objects WHERE tree_id = ?", (tree_id,))
+        if row is None:
+            return None
+        serialized = row[0]
+        try:
+            records = json.loads(serialized)
+            if not isinstance(records, list) or any(not isinstance(record, list) or len(record) != 3 for record in records):
+                raise ValueError("invalid cached tree entry")
+            entries = _verify_tree(tree_id, [TreeEntry(*record) for record in records])
+        except (TypeError, ValueError, RuntimeError):
+            self._execute("DELETE FROM source_tree_objects WHERE tree_id = ? AND entries = ?", (tree_id, serialized))
+            return None
+        self._count("tree_cache_hits")
+        return entries
+
+    def _put_tree(self, tree_id: str, entries: list[TreeEntry]) -> None:
+        serialized = json.dumps([(entry.name, entry.object_id, entry.mode) for entry in entries], ensure_ascii=False, separators=(",", ":"))
+        self._execute("INSERT OR REPLACE INTO source_tree_objects VALUES (?, ?)", (tree_id, serialized))
 
 
 def _root_tree(api: RepositoryApi, head: str) -> str:
@@ -46,15 +173,21 @@ def _root_tree(api: RepositoryApi, head: str) -> str:
     return tree_ids[0]
 
 
+def _safe_name(name: Any) -> bool:
+    return isinstance(name, str) and name not in {"", ".", ".."} and "/" not in name and "\\" not in name and all(ord(char) >= 32 and char != "\x7f" for char in name)
+
+
 def _tree_entry(row: Any, oid_length: int) -> TreeEntry:
     if not isinstance(row, dict):
         raise RuntimeError("GitCode tree returned an invalid entry")
     name = row.get("name")
-    if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\\" in name or any(ord(char) < 32 or ord(char) == 127 for char in name) or row.get("path") != name:
+    if not _safe_name(name) or row.get("path") != name:
         raise RuntimeError("GitCode tree returned an unsafe or non-child path")
 
     kind = row.get("type")
     mode = row.get("mode")
+    if not isinstance(kind, str) or not isinstance(mode, str):
+        raise RuntimeError(f"GitCode tree returned an invalid entry type/mode for {name}")
     if kind == "tree" and mode in {"040000", "40000"}:
         mode = "40000"
     elif kind == "blob" and mode in {"100644", "100755", "120000"}:
@@ -108,6 +241,16 @@ def _load_tree(api: RepositoryApi, tree_id: str) -> list[TreeEntry]:
             break
         page += 1
 
+    return _verify_tree(tree_id, entries)
+
+
+def _verify_tree(tree_id: str, entries: list[TreeEntry]) -> list[TreeEntry]:
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, TreeEntry) or not _safe_name(entry.name) or not _is_object_id(entry.object_id, len(tree_id)) or not isinstance(entry.mode, str) or entry.mode not in {"40000", "100644", "100755", "120000", "160000"} for entry in entries
+    ):
+        raise RuntimeError(f"GitCode tree {tree_id} contains invalid object metadata")
+    if len({entry.name for entry in entries}) != len(entries):
+        raise RuntimeError(f"GitCode tree {tree_id} contains duplicate names")
     # Git sorts directory names as though they had a trailing slash.
     try:
         ordered = sorted(entries, key=lambda entry: entry.name.encode("utf-8") + (b"/" if entry.mode == "40000" else b""))
@@ -126,6 +269,7 @@ def list_source_blobs(
     *,
     submodules: list[tuple[str, str]] | None = None,
     verified_trees: dict[str, list[TreeEntry]] | None = None,
+    cache: SourceTreeCache | None = None,
 ) -> list[tuple[str, str]]:
     """List (path, blob SHA) for a pinned commit's tracked files.
 
@@ -135,15 +279,39 @@ def list_source_blobs(
     """
     if not (_is_object_id(head, 40) or _is_object_id(head, 64)):
         raise ValueError("the GitCode commit must be pinned to a full object ID")
-    root = _root_tree(api, head)
+    cached_root = cache._get_root(head) if cache is not None else None
+    root = cached_root
+    if root is None:
+        if cache is not None:
+            cache._count("root_fetches")
+        root = _root_tree(api, head)
     pending = [("", root)]
-    trees = verified_trees if verified_trees is not None else {}
+    trees: dict[str, list[TreeEntry]] = {}
     blobs = []
     gitlinks = []
     while pending:
         prefix, tree_id = pending.pop()
         if tree_id not in trees:
-            trees[tree_id] = _load_tree(api, tree_id)
+            entries = verified_trees.get(tree_id) if verified_trees is not None else None
+            if entries is not None:
+                try:
+                    entries = _verify_tree(tree_id, entries)
+                except RuntimeError:
+                    entries = None
+                else:
+                    if cache is not None:
+                        cache._count("verified_tree_map_hits")
+            if entries is None and cache is not None:
+                entries = cache._get_tree(tree_id)
+            if entries is None:
+                if cache is not None:
+                    cache._count("tree_fetches")
+                entries = _load_tree(api, tree_id)
+                if cache is not None:
+                    cache._put_tree(tree_id, entries)
+            trees[tree_id] = entries
+            if verified_trees is not None:
+                verified_trees[tree_id] = list(entries)
         for entry in trees[tree_id]:
             path = f"{prefix}{entry.name}"
             if entry.mode == "40000":
@@ -152,6 +320,8 @@ def list_source_blobs(
                 gitlinks.append((path, entry.object_id))
             else:
                 blobs.append((path, entry.object_id))
+    if cache is not None and cached_root is None:
+        cache._put_root(head, root)
     if submodules is not None:
         submodules.extend(sorted(gitlinks))
     return sorted(blobs)

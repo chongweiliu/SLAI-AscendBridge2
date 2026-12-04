@@ -32,12 +32,12 @@ try:
     from scripts.check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
     from scripts.gitcode_blob_scan import BlobScanner
     from scripts.gitcode_http import GitCodeRateLimiter
-    from scripts.gitcode_source_tree import TreeEntry, list_source_blobs
+    from scripts.gitcode_source_tree import SourceTreeCache, list_source_blobs
 except ModuleNotFoundError:
     from check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
     from gitcode_blob_scan import BlobScanner
     from gitcode_http import GitCodeRateLimiter
-    from gitcode_source_tree import TreeEntry, list_source_blobs
+    from gitcode_source_tree import SourceTreeCache, list_source_blobs
 
 SOURCES = {
     "ascend": {"organization": "Ascend", "organization_url": "https://gitcode.com/Ascend"},
@@ -104,8 +104,12 @@ def enumerate_repositories(organization: str, timeout: int = 30) -> list[Reposit
         payload, headers = _request_json(f"{api_root}/orgs/{organization}/repos?{query}", timeout)
         if not isinstance(payload, list):
             raise TypeError(f"unexpected repository response for {organization}: {type(payload).__name__}")
-        if expected_total is None and headers.get("total_count"):
-            expected_total = int(headers["total_count"])
+        raw_total = headers.get("total_count")
+        if raw_total is not None:
+            page_total = int(raw_total)
+            if expected_total is not None and page_total != expected_total:
+                raise RuntimeError(f"repository inventory changed while paging {organization}")
+            expected_total = page_total
         returned_entries += len(payload)
         for item in payload:
             if item.get("private") or item.get("internal"):
@@ -765,13 +769,14 @@ def _scan_pinned_repository(
     timeout: int,
     scanner: BlobScanner,
     cached: tuple[dict, list[dict]] | None,
-    verified_trees: dict[str, list[TreeEntry]] | None = None,
+    tree_cache: SourceTreeCache | None = None,
 ) -> tuple[dict, list[dict], list[dict]]:
     url = repository.html_url
     row = {
         "repository": url,
         "default_branch": repository.default_branch,
         "head_revision": None,
+        "head_checked_at": None,
         "status": "search_incomplete",
         "source_tree_complete": False,
         "source_blobs_expected": None,
@@ -781,10 +786,11 @@ def _scan_pinned_repository(
     try:
         head = _default_branch_head(repository, timeout)
         row["head_revision"] = head
+        row["head_checked_at"] = datetime.now(timezone.utc).isoformat()
         if cached and cached[0]["head_revision"] == head and cached[0]["default_branch"] == repository.default_branch:
-            return {**cached[0], "resumed": True}, cached[1], []
+            return {**cached[0], "head_checked_at": row["head_checked_at"], "resumed": True}, cached[1], []
         submodules: list[tuple[str, str]] = []
-        blobs = list_source_blobs(lambda resource: _repo_response(repository, resource, timeout), head, submodules=submodules, verified_trees=verified_trees)
+        blobs = list_source_blobs(lambda resource: _repo_response(repository, resource, timeout), head, submodules=submodules, cache=tree_cache)
     except Exception as exc:  # noqa: BLE001 - a repository with unavailable evidence remains incomplete
         return row, [], [{"repository": url, "error": str(exc)}]
 
@@ -855,9 +861,8 @@ def _build_pinned_source_report(
     matches = []
     errors = []
     checkpoint = getattr(args, "source_checkpoint", None) or DEFAULT_SOURCE_CHECKPOINT
-    verified_trees: dict[str, list[TreeEntry]] = {}
-    with BlobScanner(checkpoint, queries) as scanner, ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures = [executor.submit(_scan_pinned_repository, repo, queries, args.timeout, scanner, cached.get(repo.html_url), verified_trees) for repo in repositories]
+    with SourceTreeCache(checkpoint) as tree_cache, BlobScanner(checkpoint, queries) as scanner, ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = [executor.submit(_scan_pinned_repository, repo, queries, args.timeout, scanner, cached.get(repo.html_url), tree_cache) for repo in repositories]
         for future in as_completed(futures):
             row, repo_matches, repo_errors = future.result()
             rows.append(row)
@@ -870,6 +875,7 @@ def _build_pinned_source_report(
                     flush=True,
                 )
         stats = scanner.stats()
+        tree_stats = tree_cache.stats()
     rows.sort(key=lambda row: row["repository"].casefold())
     matches.sort(key=lambda hit: (hit["repository"].casefold(), hit["path"], hit["query"]))
     errors.sort(key=lambda error: (error["repository"].casefold(), error.get("path", "")))
@@ -884,6 +890,7 @@ def _build_pinned_source_report(
         "search_endpoint": DETAIL_API_ROOT,
         "source_scan_policy": SOURCE_SCAN_POLICY,
         "source_scan_stats": stats,
+        "source_tree_stats": tree_stats,
         "downloaded_repositories": False,
         "sources": sources,
         "enumeration_errors": enumeration_errors,

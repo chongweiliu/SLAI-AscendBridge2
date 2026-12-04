@@ -1,7 +1,10 @@
 import base64
 import hashlib
+import random
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -82,7 +85,80 @@ class BlobScannerTests(unittest.TestCase):
                 self.assertEqual(result["foo"]["count"], 1)
                 self.assertEqual(result["no_hit"]["count"], 0)
                 never_fetch.assert_not_called()
-                self.assertEqual(scanner.stats(), {"blob_fetches": 0, "blob_cache_hits": 1, "lfs_pointer_scans": 0})
+                self.assertEqual(scanner.stats(), {"blob_fetches": 0, "blob_cache_hits": 1, "blob_filter_negatives": 0, "lfs_pointer_scans": 0})
+
+    def test_new_alias_can_skip_an_old_blob_but_still_fetch_a_new_sha(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            original_sha, original = blob(b"existing text before daily changes")
+            updated_sha, updated = blob(b"existing text adds new_kernel")
+            with BlobScanner(path, ["existing"]) as scanner:
+                scanner.scan(lambda _: original, original_sha)
+
+            with BlobScanner(path, [" new_kernel ", "some_other_operator"]) as scanner:
+                api = Mock(return_value=updated)
+                self.assertEqual(scanner.scan(api, original_sha)["new_kernel"], {"count": 0, "snippets": []})
+                api.assert_not_called()
+                self.assertEqual(scanner.stats()["blob_filter_negatives"], 2)
+                self.assertEqual(scanner.scan(api, updated_sha)["new_kernel"]["count"], 1)
+                api.assert_called_once_with(f"git/blobs/{updated_sha}")
+
+    def test_filter_candidates_fall_back_to_exact_unicode_and_binary_search(self):
+        cases = (
+            ("Straße".encode("utf-8"), "STRASSE"),
+            ("Straße".encode("utf-16"), "STRASSE"),
+            ("Straße".encode("utf-32"), "STRASSE"),
+            *((b"\xff\xff\xfe\n" + "ExampleOp".encode(encoding) + b"\xf8", "exampleop") for encoding in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")),
+        )
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            for raw, query in cases:
+                with self.subTest(raw=raw, query=query):
+                    sha, payload = blob(raw)
+                    with BlobScanner(path, ["bootstrap"]) as scanner:
+                        scanner.scan(lambda _: payload, sha)
+                    with BlobScanner(path, [query, "unrelated_artifact"]) as scanner:
+                        api = Mock(return_value=payload)
+                        result = scanner.scan(api, sha)
+                        self.assertEqual(result[query]["count"], 1)
+                        self.assertEqual(result["unrelated_artifact"]["count"], 0)
+                        self.assertEqual(scanner.stats()["blob_filter_negatives"], 1)
+                        api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_broken_unknown_and_legacy_filters_trigger_verified_fetches(self):
+        mutations = (
+            "UPDATE blob_scan_filters SET bitmap=zeroblob(length(bitmap))",
+            "UPDATE blob_scan_filters SET version=version+999",
+            "DROP TABLE blob_scan_filters",
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), TemporaryDirectory() as temporary:
+                path = Path(temporary) / "cache.sqlite3"
+                sha, payload = blob(b"original bootstrap proof and target_kernel")
+                with BlobScanner(path, ["bootstrap"]) as scanner:
+                    scanner.scan(lambda _: payload, sha)
+                with closing(sqlite3.connect(path)) as connection, connection:
+                    connection.execute(mutation)
+                with BlobScanner(path, ["bootstrap"]) as scanner:
+                    self.assertEqual(scanner.scan(Mock(side_effect=AssertionError), sha)["bootstrap"]["count"], 1)
+                with BlobScanner(path, ["target_kernel"]) as scanner:
+                    api = Mock(return_value=payload)
+                    self.assertEqual(scanner.scan(api, sha)["target_kernel"]["count"], 1)
+                    api.assert_called_once_with(f"git/blobs/{sha}")
+                    self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
+
+    def test_short_queries_and_unusable_filters_use_exact_search(self):
+        for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(9000), "unseen_kernel"), (b"X" * 65_537, "unseen_kernel")):
+            with self.subTest(size=len(raw), query=query), TemporaryDirectory() as temporary:
+                path = Path(temporary) / "cache.sqlite3"
+                sha, payload = blob(raw)
+                with BlobScanner(path, ["bootstrap"]) as scanner:
+                    scanner.scan(lambda _: payload, sha)
+                with BlobScanner(path, [query]) as scanner:
+                    api = Mock(return_value=payload)
+                    self.assertEqual(scanner.scan(api, sha)[query], {"count": 0, "snippets": []})
+                    api.assert_called_once_with(f"git/blobs/{sha}")
+                    self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
 
     def test_concurrent_references_share_one_fetch(self):
         sha, payload = blob(b"foo")

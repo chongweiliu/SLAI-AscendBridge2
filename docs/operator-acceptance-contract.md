@@ -69,7 +69,9 @@ python scripts/search_operator_communities.py \
 
 如已配置进程级 `GITCODE_TOKEN`，仓库清单和版本查询走 GitCode 授权的 OpenAPI，代码搜索仍走独立的索引接口。默认同一主机每秒至多启动一次请求，多个 worker 共用间隔。HTTP 429 按 `Retry-After` 退避，服务端未给出有效时间时使用指数退避。较长的冷却会记入本轮审计，待配额恢复后续跑。
 
-续跑时保留相同的模式、`--operator` 和 `--query` 参数，加上 `--resume-report <上轮报告>`，并把 `--output` 指向本轮报告。脚本重新枚举仓库、核对默认分支 HEAD，只复用版本一致且证据完整的记录。`--verify-sources` 默认共用 `.cache/operator-source-scan.sqlite3` 中的已验证匹配证据，同一 blob 在不同仓库出现时复用已有结果。可用 `--source-checkpoint` 指定其他位置。检查点只保存匹配结果，源码按需读取。报告包含仓库复用数、文件覆盖数、blob 实际读取数和缓存命中数。
+每轮 `--verify-sources` 重新枚举公开仓库并读取默认分支 HEAD，报告记录各仓的提交和核对时间。新版 HEAD 按其目录树扫描，哈希相同的子树和文件可以跨提交、仓库和算子复用。短语指纹能证明关键词未出现时直接记录未命中，可能命中时读取固定版本的文件精确确认。新增仓库、变更对象和证据不足的查询都由本轮处理。
+
+证据默认保存在 `.cache/operator-source-scan.sqlite3`，也可用 `--source-checkpoint` 指定共享路径。库中保存目录元数据、短语指纹和匹配证据。续跑同一算子时保留相同模式及查询，加 `--resume-report <上轮报告>`，脚本核对 HEAD 后复用完整的仓库记录。报告分别统计目录对象、文件读取、指纹排除和复用数量。
 
 进入自研前先校验搜索报告。
 

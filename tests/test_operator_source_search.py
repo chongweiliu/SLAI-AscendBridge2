@@ -21,6 +21,54 @@ BLOB = {"encoding": "base64", "content": base64.b64encode(BODY).decode(), "size"
 
 
 class PinnedOperatorSourceTests(unittest.TestCase):
+    def test_new_inventory_and_head_changes_only_read_new_blobs(self):
+        updated = "b" * 40
+        added_head = "c" * 40
+        added_repo = search.Repository("cann", "new-ops", "https://gitcode.com/cann/new-ops", "master")
+        added_body = b"void example_op(int extra) {}\n"
+        added_sha = hashlib.sha1(f"blob {len(added_body)}\0".encode() + added_body, usedforsecurity=False).hexdigest()
+        current_heads = {repo.html_url: HEAD for repo in REPOSITORIES}
+        inventories = {repo.organization: [repo] for repo in REPOSITORIES}
+        trees = {
+            HEAD: [("original.cpp", SHA)],
+            updated: [("renamed.cpp", SHA)],
+            added_head: [("new.cpp", added_sha)],
+        }
+
+        def inventory(organization, timeout):
+            return inventories[organization]
+
+        def fetch(_repo, resource, _timeout):
+            return {SHA: BODY, added_sha: added_body}[resource.rsplit("/", 1)[1]]
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            args = Namespace(operator=QUERY, query=[QUERY], verify_sources=True, workers=2, timeout=5, source_checkpoint=path / "checkpoint.sqlite3")
+            with (
+                patch.object(search, "enumerate_repositories", side_effect=inventory) as enumerate_repos,
+                patch.object(search, "_default_branch_head", side_effect=lambda repo, timeout: current_heads[repo.html_url]) as head,
+                patch.object(search, "list_source_blobs", side_effect=lambda api, revision, **kwargs: trees[revision]) as list_tree,
+                patch.object(search, "_repo_api", side_effect=fetch) as fetch_blob,
+            ):
+                first = search.build_report(args)
+                args.resume_report = path / "prior.json"
+                args.resume_report.write_text(json.dumps(first), encoding="utf-8")
+                current_heads[REPOSITORIES[0].html_url] = updated
+                current_heads[added_repo.html_url] = added_head
+                inventories[added_repo.organization].append(added_repo)
+                second = search.build_report(args)
+
+        self.assertEqual(first["repositories_scanned"], 2)
+        self.assertEqual(second["repositories_scanned"], 3)
+        self.assertEqual(second["repositories_reused"], 1)
+        self.assertEqual(enumerate_repos.call_count, 4)
+        self.assertEqual(head.call_count, 5)
+        self.assertEqual(list_tree.call_count, 4)
+        self.assertEqual(fetch_blob.call_count, 2)
+        self.assertEqual(second["source_scan_stats"]["blob_fetches"], 1)
+        self.assertEqual({(hit["path"], hit["revision"]) for hit in second["matches"]}, {("renamed.cpp", updated), ("original.cpp", HEAD), ("new.cpp", added_head)})
+        self.assertEqual(validate_community_report(second, require_scoped=True), [])
+
     def test_pinned_scan_deduplicates_shared_blobs_and_resumes_at_the_same_head(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
