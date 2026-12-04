@@ -91,7 +91,7 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 2. **第二段：GitCode CANN 社区 + Ascend 社区现成算子**
    - 固定入口：[CANN](https://gitcode.com/cann) 与 [Ascend](https://gitcode.com/Ascend)
    - 从项目根运行 `python scripts/search_operator_communities.py --operator <op> --query <aten名> --query <API名> --query <CUDA或Triton名> --query <语义同义词> --output <adaptation_path>/operators/<op>/community_search.json`。先用 namespace 搜索快速找候选。逐项确认候选来源、版本、签名、语义和 NPU 执行，再采用兼容的现成实现
-   - 未确认兼容实现时，以相同别名加 `--verify-repositories` 重跑。若已有对应的逐仓报告，用 `--resume-report <上轮报告>` 并输出到新报告，复用 HEAD 一致且证据完整的记录。若配额冷却导致未完成，保留报告并在配额恢复后续跑。`GITCODE_TOKEN` 仅通过进程环境注入，禁止写入报告、仓库和命令参数。检索使用服务端 API，禁止 clone/fetch 仓库或建立源码缓存
+   - 未确认兼容实现时，以相同别名加 `--verify-sources --source-progress` 对两个组织的公开仓库做固定 HEAD 源码扫描。保留 SQLite 检查点。已有相同模式的逐仓报告时，用 `--resume-report <上轮报告>` 输出到新报告，复用 HEAD 一致且证据完整的记录。配额冷却后用原检查点续跑。`GITCODE_TOKEN` 仅通过进程环境注入。检索使用服务端 API，禁止 clone/fetch 仓库或建立源码缓存
    - 把查询词、仓库 commit、代码链接和逐项采用或淘汰理由写入 TRIAGE.md / operator_gap_report.md。分页、版本核对、覆盖或接口未完成时，保留缺口和检索工件，上报 `search_incomplete` 等待续查
 
 3. **第三段：cannbot 生成新算子**

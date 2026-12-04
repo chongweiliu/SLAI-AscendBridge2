@@ -76,7 +76,7 @@ adapter 继续 / npu-optimizer 集成测速 → benchmark → optimization → b
 ## 四、关键规则（必读，血泪换的）
 
 1. **三段式优先级**：标准 PyTorch 原生 NPU > torch_npu 单一原生接口 > [CANN](https://gitcode.com/cann) / [Ascend](https://gitcode.com/Ascend) 现成实现 > cannbot 新建。若 torch_npu 没有单一、公开、语义等价的接口，就判定为没有；禁止组合多个 torch_npu 接口冒充一个原生接口。
-2. **社区搜索必须完整且禁止下载仓库**：使用 `scripts/search_operator_communities.py` 全量分页枚举两个组织的公开仓库，用 `--verify-repositories` 按仓库和关键词完整调用 GitCode 服务端代码搜索。只有报告 `complete=true`、`downloaded_repositories=false`、服务端未截断且覆盖数等于枚举数时才能下“未找到”结论；分页或接口失败必须导致 `search_incomplete`。
+2. **社区搜索要求完整源码覆盖**。使用 `scripts/search_operator_communities.py --verify-sources` 分页枚举两个组织的公开仓库，固定默认分支提交，基于 GitCode API 按文件核验和扫描。范围以报告的仓库、提交和关键词为准。文件、分页或接口失败时保留 `search_incomplete`。先用默认索引搜索寻找候选，已验证文件的匹配证据可在续跑中复用。
 3. **先获取参考源码**：Architect 前必做。CUDA kernel（设计蓝本）+ 纯 torch golden（精度对照）+ 模型调用点（形状/dtype/是否非连续）。
 4. **cannbot 算子集成必须 `.contiguous()`**：算子按裸指针读不遵守 torch strides，来自 torch.split/transpose/view 的非连续张量必须 `.contiguous()`。
 5. **Reviewer 必须含真实权重 fuzz**：加载 pretrained 跑 50+ 样本 op vs golden，覆盖实际模型配置，并把样本数、dtype/shape、误差指标、非连续输入、stream 和连续调用结果写入 `acceptance.json`。

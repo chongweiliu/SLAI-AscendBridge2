@@ -1,9 +1,10 @@
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
-from scripts.check_operator_acceptance import check_operators, validate_community_report
+from scripts.check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, SOURCE_SCAN_POLICY, check_operators, validate_community_report
 from scripts.check_operator_gap import load_gap
 
 
@@ -75,6 +76,14 @@ class OperatorGapContractTests(unittest.TestCase):
         community.joinpath("community_search.json").write_text("{}", encoding="utf-8")
         self.assertEqual(len(check_operators(self.base, stage="benchmark")), 1)
 
+    def test_reused_community_solution_does_not_require_pinned_source_search(self):
+        for method in ("gitcode_community", "ascend_community"):
+            with self.subTest(method=method):
+                self.manifest["method"] = method
+                self.manifest["resolution"]["revision"] = "a" * 40
+                self.complete()
+                self.assertEqual(check_operators(self.base, stage="adaptation", model_id="org/model")[0][1], [])
+
     def test_accuracy_failure_or_fallback_blocks_completion(self):
         self.runtime["fallback_count"] = 1
         self.complete(error=5000)
@@ -124,7 +133,7 @@ class OperatorGapContractTests(unittest.TestCase):
 
 
 class CommunityScopeAcceptanceTests(unittest.TestCase):
-    def test_new_generation_requires_each_repository_query_and_head_comparison(self):
+    def test_indexed_evidence_requires_each_repository_query_and_head_comparison(self):
         indexed = "a" * 40
         head = "b" * 40
         sources = [{"organization": org, "organization_url": f"https://gitcode.com/{org}", "repositories_enumerated": 1} for org in ("Ascend", "cann")]
@@ -170,12 +179,94 @@ class CommunityScopeAcceptanceTests(unittest.TestCase):
             "query_audits": queries,
             "matches": [],
         }
-        self.assertEqual(validate_community_report(report, require_scoped=True), [])
+        self.assertEqual(validate_community_report(report), [])
+        self.assertIn("custom generation requires a verified pinned source search", validate_community_report(report, require_scoped=True))
         wrong_revision = queries[0] | {"index_revision": "wrong"}
         wrong_scope = report | {"query_audits": [wrong_revision, queries[1]]}
-        self.assertTrue(any("revisions must match" in error for error in validate_community_report(wrong_scope, require_scoped=True)))
+        self.assertTrue(any("revisions must match" in error for error in validate_community_report(wrong_scope)))
         queries[0]["head_delta"] = {"complete": False}
-        self.assertTrue(any("complete comparison" in error for error in validate_community_report(report, require_scoped=True)))
+        self.assertTrue(any("complete comparison" in error for error in validate_community_report(report)))
+
+    def setUp(self):
+        sources = [{"organization": org, "organization_url": f"https://gitcode.com/{org}", "repositories_enumerated": 1} for org in ("Ascend", "cann")]
+        repositories = [
+            {
+                "repository": source["organization_url"] + "/operators",
+                "default_branch": "master",
+                "head_revision": "a" * 40,
+                "status": "covered_by_pinned_source",
+                "source_tree_complete": True,
+                "source_blobs_expected": 1,
+                "source_blobs_scanned": 1,
+            }
+            for source in sources
+        ]
+        repository = repositories[0]["repository"]
+        head = repositories[0]["head_revision"]
+        self.pinned_report = {
+            "contract_version": 1,
+            "operator": "selected_op",
+            "search_mode": PINNED_SOURCE_SEARCH_MODE,
+            "source_scan_policy": SOURCE_SCAN_POLICY,
+            "complete": True,
+            "downloaded_repositories": False,
+            "repository_source_coverage_verified": True,
+            "repositories_expected": 2,
+            "repositories_scanned": 2,
+            "repositories_failed": 0,
+            "sources": sources,
+            "repositories": repositories,
+            "enumeration_errors": [],
+            "search_errors": [],
+            "queries": ["selected_op"],
+            "query_audits": [],
+            "matches": [
+                {
+                    "query": "selected_op",
+                    "repository": repository,
+                    "path": "op kernel/source.cpp",
+                    "branch": "master",
+                    "revision": head,
+                    "blob_sha": "c" * 40,
+                    "match_count": 2,
+                    "evidence_truncated": False,
+                    "url": f"{repository}/blob/{head}/op%20kernel/source.cpp#L1",
+                }
+            ],
+        }
+
+    def test_pinned_source_accepts_complete_proof_with_or_without_matches(self):
+        self.assertEqual(validate_community_report(self.pinned_report, require_scoped=True), [])
+        self.pinned_report["matches"] = []
+        self.pinned_report["repositories"][0].update(source_blobs_expected=0, source_blobs_scanned=0)
+        self.assertEqual(validate_community_report(self.pinned_report, require_scoped=True), [])
+
+    def test_pinned_source_rejects_missing_or_inconsistent_proof(self):
+        for field in ("source_scan_policy", "repository_source_coverage_verified", "enumeration_errors", "search_errors"):
+            with self.subTest(field=field):
+                report = deepcopy(self.pinned_report)
+                del report[field]
+                self.assertTrue(validate_community_report(report, require_scoped=True))
+        for field, value in (("head_revision", "unknown"), ("source_tree_complete", False), ("source_blobs_scanned", 0), ("source_blobs_expected", True)):
+            with self.subTest(field=field):
+                report = deepcopy(self.pinned_report)
+                report["repositories"][0][field] = value
+                self.assertTrue(validate_community_report(report, require_scoped=True))
+
+    def test_pinned_source_rejects_stale_or_unverified_matches(self):
+        for field, value in (
+            ("revision", "b" * 40),
+            ("blob_sha", "unknown"),
+            ("branch", "dev"),
+            ("query", "untested_op"),
+            ("path", "op kernel/../source.cpp"),
+            ("evidence_truncated", True),
+            ("url", "https://gitcode.com/Ascend/operators/blob/master/source.cpp"),
+        ):
+            with self.subTest(field=field):
+                report = deepcopy(self.pinned_report)
+                report["matches"][0][field] = value
+                self.assertTrue(validate_community_report(report, require_scoped=True))
 
 
 if __name__ == "__main__":
