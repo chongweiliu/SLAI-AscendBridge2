@@ -8,7 +8,8 @@ import re
 import sqlite3
 import threading
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,7 @@ class SourceTreeCache:
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS source_tree_roots (head TEXT PRIMARY KEY, root TEXT NOT NULL, checksum TEXT NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS source_tree_objects (tree_id TEXT PRIMARY KEY, entries TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS source_index_receipts (digest TEXT PRIMARY KEY)")
                 db.execute("SELECT head, root, checksum FROM source_tree_roots LIMIT 0")
                 db.execute("SELECT tree_id, entries FROM source_tree_objects LIMIT 0")
         except sqlite3.Error:
@@ -146,8 +148,61 @@ class SourceTreeCache:
         return entries
 
     def _put_tree(self, tree_id: str, entries: list[TreeEntry]) -> None:
-        serialized = json.dumps([(entry.name, entry.object_id, entry.mode) for entry in entries], ensure_ascii=False, separators=(",", ":"))
-        self._execute("INSERT OR REPLACE INTO source_tree_objects VALUES (?, ?)", (tree_id, serialized))
+        self._execute("INSERT OR REPLACE INTO source_tree_objects VALUES (?, ?)", (tree_id, _serialize_tree(entries)))
+
+    @contextmanager
+    def published_index_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Install a verified package across all cache tables atomically."""
+        with self._lock:
+            if self._connection is None or not self._persistent:
+                raise ValueError("source index import requires a writable persistent checkpoint")
+            with self._connection as db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+
+
+def write_published_trees(db: sqlite3.Connection, records: Iterable[tuple[str, bytes]]) -> None:
+    rows = ((tree_id, _serialize_tree(decode_git_tree(tree_id, body))) for tree_id, body in records)
+    db.executemany("INSERT OR REPLACE INTO source_tree_objects VALUES (?, ?)", rows)
+
+
+def write_published_roots(db: sqlite3.Connection, records: Iterable[tuple[str, str]]) -> None:
+    for head, root in records:
+        if db.execute("SELECT 1 FROM source_tree_objects WHERE tree_id = ?", (root,)).fetchone() is None:
+            raise ValueError(f"source index does not contain root tree {root}")
+        prior = db.execute("SELECT root, checksum FROM source_tree_roots WHERE head = ?", (head,)).fetchone()
+        if prior is not None and prior[0] != root and _is_object_id(prior[0], len(head)) and prior[1] == _binding_checksum(head, prior[0]):
+            raise ValueError(f"source index conflicts with the verified root for {head}")
+        db.execute("INSERT OR REPLACE INTO source_tree_roots VALUES (?, ?, ?)", (head, root, _binding_checksum(head, root)))
+
+
+def _serialize_tree(entries: list[TreeEntry]) -> str:
+    return json.dumps([(entry.name, entry.object_id, entry.mode) for entry in entries], ensure_ascii=False, separators=(",", ":"))
+
+
+def decode_git_tree(tree_id: str, body: bytes) -> list[TreeEntry]:
+    """Decode a canonical Git tree body and verify its content address."""
+    if not (_is_object_id(tree_id, 40) or _is_object_id(tree_id, 64)):
+        raise ValueError("invalid Git tree object ID")
+    width = len(tree_id) // 2
+    entries = []
+    cursor = 0
+    while cursor < len(body):
+        separator = body.find(b" ", cursor)
+        end = body.find(b"\0", cursor)
+        if separator < cursor or separator >= end or end + 1 + width > len(body):
+            raise ValueError(f"malformed Git tree {tree_id}")
+        try:
+            mode = body[cursor:separator].decode("ascii")
+            name = body[separator + 1 : end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"unsupported path bytes in Git tree {tree_id}") from exc
+        cursor = end + 1 + width
+        entries.append(TreeEntry(name, body[end + 1 : cursor].hex(), mode))
+    verified = _verify_tree(tree_id, entries)
+    if verified != entries:
+        raise ValueError(f"Git tree {tree_id} has noncanonical entry order")
+    return verified
 
 
 def _root_tree(api: RepositoryApi, head: str) -> str:

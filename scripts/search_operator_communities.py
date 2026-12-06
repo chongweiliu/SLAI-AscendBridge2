@@ -33,11 +33,13 @@ try:
     from scripts.gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from scripts.gitcode_http import GitCodeRateLimiter
     from scripts.gitcode_source_tree import SourceTreeCache, list_source_blobs
+    from scripts.import_gitcode_source_index import install_index
 except ModuleNotFoundError:
     from check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
     from gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from gitcode_http import GitCodeRateLimiter
     from gitcode_source_tree import SourceTreeCache, list_source_blobs
+    from import_gitcode_source_index import install_index
 
 SOURCES = {
     "ascend": {"organization": "Ascend", "organization_url": "https://gitcode.com/Ascend"},
@@ -863,7 +865,11 @@ def _build_pinned_source_report(
     matches = []
     errors = []
     checkpoint = getattr(args, "source_checkpoint", None) or DEFAULT_SOURCE_CHECKPOINT
+    index = getattr(args, "source_index", None)
+    index_stats = None
     with SourceTreeCache(checkpoint) as tree_cache, BlobScanner(checkpoint, queries) as scanner, ThreadPoolExecutor(max_workers=args.workers) as executor:
+        if index is not None:
+            index_stats = install_index(index, args.source_index_sha256, tree_cache, scanner)
         futures = [executor.submit(_scan_pinned_repository, repo, queries, args.timeout, scanner, cached.get(repo.html_url), tree_cache) for repo in repositories]
         for future in as_completed(futures):
             row, repo_matches, repo_errors = future.result()
@@ -894,6 +900,7 @@ def _build_pinned_source_report(
         "source_matcher_version": SOURCE_MATCHER_VERSION,
         "source_scan_stats": stats,
         "source_tree_stats": tree_stats,
+        "source_index": index_stats,
         "downloaded_repositories": False,
         "sources": sources,
         "enumeration_errors": enumeration_errors,
@@ -922,6 +929,10 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("at least one non-empty --query is required")
     verify = getattr(args, "verify_repositories", False)
     verify_sources = getattr(args, "verify_sources", False)
+    index = getattr(args, "source_index", None)
+    index_digest = getattr(args, "source_index_sha256", None)
+    if (index is None) != (index_digest is None) or (index is not None and not verify_sources):
+        raise ValueError("--source-index and --source-index-sha256 must be used together with --verify-sources")
     resume_path = getattr(args, "resume_report", None)
     if resume_path and not (verify or verify_sources):
         raise ValueError("--resume-report requires --verify-repositories or --verify-sources")
@@ -1037,6 +1048,8 @@ def main() -> int:
     mode.add_argument("--verify-sources", action="store_true", help="Enumerate and scan all Git-tracked blobs at each repository's pinned default branch HEAD")
     parser.add_argument("--resume-report", type=Path, help="Reuse complete repository audits from this report after verifying their default branch HEADs")
     parser.add_argument("--source-checkpoint", type=Path, help="SQLite match evidence for --verify-sources, shared across runs by default")
+    parser.add_argument("--source-index", type=Path, help="Extracted, trusted compact index package directory for --verify-sources")
+    parser.add_argument("--source-index-sha256", help="Independently trusted SHA-256 of the compact index manifest")
     parser.add_argument("--source-progress", action="store_true", help="Print repository completion during --verify-sources")
     args = parser.parse_args()
     if args.workers < 1:

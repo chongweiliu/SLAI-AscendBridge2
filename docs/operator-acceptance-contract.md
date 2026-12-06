@@ -73,6 +73,27 @@ python scripts/search_operator_communities.py \
 
 证据默认保存在 `.cache/operator-source-scan.sqlite3`，也可用 `--source-checkpoint` 指定共享路径。库中保存目录元数据、短语指纹和匹配证据。匹配证据按匹配算法和 Python Unicode 数据版本复用。续跑同一算子时保留相同模式及查询，加 `--resume-report <上轮报告>`，脚本核对 HEAD 和匹配版本后复用完整的仓库记录。报告分别统计目录对象、文件读取、指纹排除和复用数量。
 
+### 构建和复用紧凑索引
+
+在独立构建机准备固定提交的浅层或裸 Git 仓库。构建命令通过 Git 批量读取并校验对象，每个 Git 哈希只建一次索引。重复提供 `--snapshot` 可合并多个仓库。发布目录中包含清单和按哈希前缀划分的压缩分片，适合用作开源仓库的 Release 附件。
+
+```bash
+python scripts/build_gitcode_source_index.py \
+  --snapshot https://gitcode.com/cann/ops-cv "$INDEXED_COMMIT" "$SNAPSHOT_REPO" \
+  --output "$INDEX_PACKAGE_DIR"
+```
+
+下载并解包 Release 分片后，从可信发布渠道取得 `manifest.json` 的 SHA-256，再导入本地检查点。导入会核对清单摘要、分片摘要、匹配版本和 Git 树对象。一份包成功导入后，后续模型任务直接使用同一个检查点。
+
+```bash
+python scripts/import_gitcode_source_index.py \
+  --package "$INDEX_PACKAGE_DIR" \
+  --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" \
+  --source-checkpoint .cache/operator-source-scan.sqlite3
+```
+
+也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。每轮照常枚举仓库并核对 HEAD。
+
 进入自研前先校验搜索报告。
 
 ```bash

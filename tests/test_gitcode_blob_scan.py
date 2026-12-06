@@ -10,9 +10,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
+from zlib import crc32
 
 from scripts import gitcode_blob_scan
-from scripts.gitcode_blob_scan import BlobScanner
+from scripts.gitcode_blob_scan import MAX_PUBLISHED_FILTER_BYTES, PUBLISHED_SHORT_ALIASES, BlobScanner, build_published_filter
 
 
 def blob(raw: bytes, algorithm: str = "sha1") -> tuple[str, dict]:
@@ -129,9 +130,9 @@ class BlobScannerTests(unittest.TestCase):
 
     def test_broken_unknown_and_legacy_filters_trigger_verified_fetches(self):
         mutations = (
-            "UPDATE blob_scan_filters SET bitmap=zeroblob(length(bitmap))",
-            "UPDATE blob_scan_filters SET version='unknown-filter-version'",
-            "DROP TABLE blob_scan_filters",
+            "UPDATE blob_scan_published_filters SET bitmap=zeroblob(length(bitmap))",
+            "UPDATE blob_scan_published_filters SET version='unknown-filter-version'",
+            "DROP TABLE blob_scan_published_filters",
         )
         for mutation in mutations:
             with self.subTest(mutation=mutation), TemporaryDirectory() as temporary:
@@ -213,7 +214,7 @@ class BlobScannerTests(unittest.TestCase):
                 )
 
     def test_short_queries_and_unusable_filters_use_exact_search(self):
-        for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(9000), "unseen_kernel"), (b"X" * 65_537, "unseen_kernel")):
+        for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(9000), "unseen_kernel"), (b"X" * (MAX_PUBLISHED_FILTER_BYTES + 1), "unseen_kernel")):
             with self.subTest(size=len(raw), query=query), TemporaryDirectory() as temporary:
                 path = Path(temporary) / "cache.sqlite3"
                 sha, payload = blob(raw)
@@ -224,6 +225,124 @@ class BlobScannerTests(unittest.TestCase):
                     self.assertEqual(scanner.scan(api, sha)[query], {"count": 0, "snippets": []})
                     api.assert_called_once_with(f"git/blobs/{sha}")
                     self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
+
+    def test_published_mask_matches_short_aliases_in_text_and_binary_domains(self):
+        cases = (
+            ("perform BMM with coſ".encode("utf-16"), ["bmm", "cos"], 1),
+            (b"\xff\xff\xfe\n" + "BMM then NMS".encode("utf-32-be") + b"\xff", ["bmm", "nms"], 2),
+        )
+        for raw, positives, flags in cases:
+            with self.subTest(domain=flags), BlobScanner(None, [*positives, "abs", "topk"]) as scanner:
+                sha, payload = blob(raw)
+                built_flags, bitmap, mask = build_published_filter(raw)
+                self.assertEqual(built_flags, flags)
+                self.assertEqual(len(bitmap), 128)
+                for alias in (*positives, "abs", "topk"):
+                    self.assertEqual(bool(mask & (1 << PUBLISHED_SHORT_ALIASES.index(alias))), alias in positives)
+                self.assertEqual(scanner.install_published_filters([(sha, built_flags, b"", mask)]), 1)
+                api = Mock(return_value=payload)
+                result = scanner.scan(api, sha)
+                self.assertEqual({query for query, evidence in result.items() if evidence["count"] > 0}, set(positives))
+                self.assertEqual(scanner.stats()["blob_filter_negatives"], 2)
+                api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_corrupted_short_mask_cannot_suppress_an_exact_match(self):
+        sha, payload = blob(b"relu input")
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            with BlobScanner(path, ["relu"]) as scanner, closing(sqlite3.connect(path)) as connection:
+                scanner.install_published_filters([(sha, *build_published_filter(b"relu input"))])
+                with connection:
+                    connection.execute("UPDATE blob_scan_published_filters SET short_mask = 0")
+                api = Mock(return_value=payload)
+                self.assertEqual(scanner.scan(api, sha)["relu"]["count"], 1)
+                self.assertEqual(scanner.stats()["blob_filter_negatives"], 0)
+                api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_binary_unicode_query_does_not_use_the_ascii_short_alias_mask(self):
+        query = "topK"
+        raw = b"\xff\xff\xfe\n" + query.encode("utf-16-le") + b"\xff"
+        sha, payload = blob(raw)
+        flags, _, mask = build_published_filter(raw)
+        self.assertEqual(flags, 2)
+        self.assertFalse(mask & (1 << PUBLISHED_SHORT_ALIASES.index("topk")))
+        with BlobScanner(None, [query]) as scanner:
+            scanner.install_published_filters([(sha, flags, b"", mask)])
+            api = Mock(return_value=payload)
+            self.assertEqual(scanner.scan(api, sha)[query]["count"], 1)
+            api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_large_published_bitmap_preserves_a_match_at_the_end_of_the_blob(self):
+        raw = b"X" * (2 * 1024 * 1024 + 1) + b"target_kernel_near_end"
+        sha, payload = blob(raw)
+        flags, bitmap, mask = build_published_filter(raw)
+        self.assertEqual(len(bitmap), 4096)
+        with BlobScanner(None, ["target_kernel_near_end", "another_unrelated_operator"]) as scanner:
+            self.assertEqual(scanner.install_published_filters([(sha, flags, bitmap, mask)]), 1)
+            api = Mock(return_value=payload)
+            results = scanner.scan(api, sha)
+            self.assertEqual(results["target_kernel_near_end"]["count"], 1)
+            self.assertEqual(results["another_unrelated_operator"]["count"], 0)
+            self.assertEqual(scanner.stats()["blob_filter_negatives"], 1)
+            api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_published_filter_installation_validates_rows_and_supports_caller_rollback(self):
+        first_sha, _ = blob(b"baseline")
+        second_sha, _ = blob(b"second object")
+        first = (first_sha, *build_published_filter(b"baseline"))
+        second = (second_sha, *build_published_filter(b"second object"))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            with BlobScanner(path, ["relu"]) as scanner, closing(sqlite3.connect(path)) as connection:
+                base = "SELECT count(*) FROM blob_scan_published_filters"
+                invalid = (
+                    ("sha", *second[1:]),
+                    (second_sha, True, second[2], second[3]),
+                    (second_sha, 0, second[2], second[3]),
+                    (second_sha, second[1], b"incomplete", second[3]),
+                    (second_sha, second[1], second[2], True),
+                    (second_sha, second[1], second[2], 1 << len(PUBLISHED_SHORT_ALIASES)),
+                )
+                for row in invalid:
+                    with self.subTest(row=row), self.assertRaises(ValueError):
+                        scanner.install_published_filters([first, row])
+                    self.assertEqual(connection.execute(base).fetchone()[0], 0)
+
+                connection.execute("BEGIN")
+                self.assertEqual(scanner.install_published_filters([first, second], connection=connection), 2)
+                self.assertEqual(connection.execute(base).fetchone()[0], 2)
+                connection.rollback()
+                self.assertEqual(connection.execute(base).fetchone()[0], 0)
+
+                with connection:
+                    scanner.install_published_filters([first, second], connection=connection)
+                never_fetch = Mock(side_effect=AssertionError)
+                self.assertEqual(scanner.scan(never_fetch, first_sha)["relu"]["count"], 0)
+                self.assertEqual(scanner.scan(never_fetch, second_sha)["relu"]["count"], 0)
+                never_fetch.assert_not_called()
+
+    def test_version_one_filter_is_safe_fallback_when_version_two_is_absent_or_empty(self):
+        raw = b"contains an immutable baseline"
+        sha, _ = blob(raw)
+        version = f"v1:{gitcode_blob_scan.SOURCE_MATCHER_VERSION}"
+        bitmap = bytearray(256)
+        for offset in range(len(raw) - 3):
+            value = crc32(raw[offset : offset + 4])
+            for index in (value & 2047, (value >> 16) & 2047):
+                bitmap[index // 8] |= 1 << (index % 8)
+        digest = hashlib.sha256(f"{version}:{sha}:text:0".encode("ascii") + b"\0" + bitmap).digest()
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            with BlobScanner(path, ["unknown_kernel_name"]) as scanner, closing(sqlite3.connect(path)) as connection:
+                with connection:
+                    connection.execute("INSERT INTO blob_scan_filters VALUES (?, ?, ?, ?, ?, ?)", (sha, version, "text", bitmap, 0, digest))
+                api = Mock(side_effect=AssertionError)
+                self.assertEqual(scanner.scan(api, sha)["unknown_kernel_name"]["count"], 0)
+                flags, _, mask = build_published_filter(raw)
+                scanner.install_published_filters([(sha, flags, b"", mask)])
+                self.assertEqual(scanner.scan(api, sha)["unknown_kernel_name"]["count"], 0)
+                self.assertEqual(scanner.stats()["blob_filter_negatives"], 2)
+                api.assert_not_called()
 
     def test_concurrent_references_share_one_fetch(self):
         sha, payload = blob(b"foo")

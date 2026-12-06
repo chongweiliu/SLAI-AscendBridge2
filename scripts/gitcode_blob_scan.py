@@ -9,7 +9,7 @@ import re
 import sqlite3
 import unicodedata
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from heapq import merge
 from itertools import islice
@@ -24,9 +24,18 @@ _MAX_SNIPPETS = 5
 _SNIPPET_WIDTH = 240
 _CODECS = ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-_FILTER_VERSION = 1
+_LEGACY_FILTER_VERSION = 1
 _NGRAM_SIZE = 4
-_FILTER_SIZES = ((1024, 256), (4096, 512), (16_384, 1024), (65_536, 2048))
+_LEGACY_FILTER_SIZES = frozenset({256, 512, 1024, 2048})
+PUBLISHED_FILTER_VERSION = 2
+MAX_PUBLISHED_FILTER_BYTES = 4 * 1024 * 1024
+PUBLISHED_SHORT_ALIASES = tuple("abs add avg bmm cos div exp iou log matmul max min mm mul nms pow relu sin sub sum topk".split())
+_PUBLISHED_FILTER_SIZES = ((1024, 128), (4096, 256), (16_384, 512), (65_536, 1024), (MAX_PUBLISHED_FILTER_BYTES, 4096))
+PUBLISHED_BITMAP_LENGTHS = frozenset({0, *(size for _, size in _PUBLISHED_FILTER_SIZES)})
+_TEXT, _BINARY, _LFS = 1, 2, 4
+_SHORT_ALIAS_BITS = {alias: 1 << index for index, alias in enumerate(PUBLISHED_SHORT_ALIASES)}
+_ALL_SHORT_BITS = (1 << len(PUBLISHED_SHORT_ALIASES)) - 1
+_UPSERT_PUBLISHED_FILTER = "INSERT OR REPLACE INTO blob_scan_published_filters VALUES (?, ?, ?, ?, ?, ?)"
 
 
 def _gram_hashes(value: bytes) -> Iterator[int]:
@@ -66,29 +75,85 @@ class _BlobFilter:
         return all(self._excludes_pattern(term) for term in terms)
 
 
-def _build_filter(raw: bytes, source: str | None, pointer: bool) -> _BlobFilter | None:
-    if len(raw) > _FILTER_SIZES[-1][0]:
-        return None
-    mode = "binary" if source is None else "text"
-    # Match the exact scanner's input domain before generating grams.
-    value = raw.lower() if source is None else source.casefold().encode("utf-8")
-    size = next((size for limit, size in _FILTER_SIZES if len(value) <= limit), None)
+_TEXT_SHORT_TERMS = tuple((alias.encode("ascii"),) for alias in PUBLISHED_SHORT_ALIASES)
+_BINARY_SHORT_TERMS = tuple(_encoded_byte_terms(alias) for alias in PUBLISHED_SHORT_ALIASES)
+
+
+@dataclass(frozen=True)
+class _PublishedFilter:
+    flags: int
+    bitmap: bytes
+    short_mask: int
+
+    @property
+    def lfs_pointer(self) -> bool:
+        return bool(self.flags & _LFS)
+
+    def digest(self, sha: str, version: str) -> bytes:
+        fields = f"{version}:{sha}:{self.flags}:{self.short_mask}"
+        return hashlib.sha256(fields.encode("ascii") + b"\0" + self.bitmap).digest()
+
+    def _excludes_pattern(self, pattern: bytes) -> bool:
+        mask = len(self.bitmap) * 8 - 1
+        for value in _gram_hashes(pattern):
+            index = value & mask
+            if not self.bitmap[index // 8] & (1 << (index % 8)):
+                return True
+        return False
+
+    def excludes(self, query: str) -> bool:
+        text = bool(self.flags & _TEXT)
+        folded = query.casefold() if text else query.lower()
+        short_bit = _SHORT_ALIAS_BITS.get(folded, 0)
+        if short_bit and (text or query.isascii()):
+            return not self.short_mask & short_bit
+        if not self.bitmap:
+            return False
+        try:
+            terms = (folded.encode("utf-8"),) if text else _encoded_byte_terms(query)
+        except UnicodeError:
+            return False
+        return all(self._excludes_pattern(term) for term in terms)
+
+
+def _published_bitmap(value: bytes) -> bytes:
+    size = next((size for limit, size in _PUBLISHED_FILTER_SIZES if len(value) <= limit), None)
     if size is None:
-        return None
+        return b""
     bitmap = bytearray(size)
     mask = size * 8 - 1
     filled = 0
     for gram in _gram_hashes(value):
-        for index in (gram & mask, (gram >> 16) & mask):
-            slot, bit = divmod(index, 8)
-            bit = 1 << bit
-            if not bitmap[slot] & bit:
-                bitmap[slot] |= bit
-                filled += 1
-        if filled >= size * 6:
-            # Discard saturated filters and never publish a bitmap for a partial scan.
-            return None
-    return _BlobFilter(mode, bytes(bitmap), pointer)
+        slot, offset = divmod(gram & mask, 8)
+        bit = 1 << offset
+        if not bitmap[slot] & bit:
+            bitmap[slot] |= bit
+            filled += 1
+            if filled >= size * 6:
+                # A partial bitmap cannot provide negative evidence.
+                return b""
+    return bytes(bitmap)
+
+
+def _build_published_filter(raw: bytes, source: str | None, pointer: bool) -> _PublishedFilter:
+    # Scan exactly the same byte domain as the authoritative matcher.
+    if source is None:
+        mode, value, patterns = _BINARY, raw.lower(), _BINARY_SHORT_TERMS
+    else:
+        mode, value, patterns = _TEXT, source.casefold().encode("utf-8"), _TEXT_SHORT_TERMS
+    short_mask = sum(1 << index for index, terms in enumerate(patterns) if any(term in value for term in terms))
+    bitmap = _published_bitmap(value) if len(raw) <= MAX_PUBLISHED_FILTER_BYTES else b""
+    return _PublishedFilter(mode | (_LFS if pointer else 0), bitmap, short_mask)
+
+
+def build_published_filter(raw: bytes) -> tuple[int, bytes, int]:
+    """Return mode/LFS flags, bitmap and short alias bits for a verified blob."""
+    filter_ = _build_published_filter(raw, _text(raw), _is_lfs_pointer(raw))
+    return filter_.flags, filter_.bitmap, filter_.short_mask
+
+
+def _valid_published_filter(flags: object, bitmap: object, short_mask: object) -> bool:
+    return type(flags) is int and flags in (_TEXT, _BINARY, _TEXT | _LFS, _BINARY | _LFS) and isinstance(bitmap, bytes) and len(bitmap) in PUBLISHED_BITMAP_LENGTHS and type(short_mask) is int and 0 <= short_mask <= _ALL_SHORT_BITS
 
 
 def _json_blob_contents(payload: Any, sha: str) -> bytes:
@@ -234,7 +299,8 @@ class BlobScanner:
             raise ValueError("at least one nonempty blob search query is required")
         self._query_set = set(self._queries)
         self._matcher_version = SOURCE_MATCHER_VERSION
-        self._filter_version = f"v{_FILTER_VERSION}:{self._matcher_version}"
+        self._legacy_filter_version = f"v{_LEGACY_FILTER_VERSION}:{self._matcher_version}"
+        self._published_filter_version = f"v{PUBLISHED_FILTER_VERSION}:{self._matcher_version}"
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path if path is not None else ":memory:", timeout=30, check_same_thread=False)
@@ -264,6 +330,17 @@ class BlobScanner:
                     PRIMARY KEY (sha, version)
                 ) WITHOUT ROWID"""
             )
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS blob_scan_published_filters (
+                    sha TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    flags INTEGER NOT NULL,
+                    bitmap BLOB NOT NULL,
+                    short_mask INTEGER NOT NULL,
+                    digest BLOB NOT NULL,
+                    PRIMARY KEY (sha, version)
+                ) WITHOUT ROWID"""
+            )
         except BaseException:
             self._db.close()
             raise
@@ -286,6 +363,30 @@ class BlobScanner:
         with self._lock:
             return self._stats.copy()
 
+    def _published_row(self, sha: str, filter_: _PublishedFilter) -> tuple[str, str, int, bytes, int, bytes]:
+        return (sha, self._published_filter_version, filter_.flags, filter_.bitmap, filter_.short_mask, filter_.digest(sha, self._published_filter_version))
+
+    def install_published_filters(self, records: Iterable[tuple[str, int, bytes, int]], *, connection: sqlite3.Connection | None = None) -> int:
+        """Install shape-checked records from an already verified source pack.
+
+        An explicit connection must use the scanner's schema and matcher scope.
+        The caller owns that connection and its transaction.
+        """
+
+        def rows() -> Iterator[tuple[str, str, int, bytes, int, bytes]]:
+            for sha, flags, bitmap, short_mask in records:
+                if not isinstance(sha, str) or not _SHA.fullmatch(sha.lower()):
+                    raise ValueError("expected a full SHA-1 or SHA-256 blob ID for published filter")
+                if not _valid_published_filter(flags, bitmap, short_mask):
+                    raise ValueError("invalid published blob filter flags, bitmap or short mask")
+                yield self._published_row(sha.lower(), _PublishedFilter(flags, bitmap, short_mask))
+
+        with self._lock:
+            if connection is not None:
+                return connection.executemany(_UPSERT_PUBLISHED_FILTER, rows()).rowcount
+            with self._db:
+                return self._db.executemany(_UPSERT_PUBLISHED_FILTER, rows()).rowcount
+
     def _cached(self, sha: str) -> tuple[dict[str, dict[str, Any]], bool]:
         rows = self._db.execute(
             "SELECT query, match_count, snippets, lfs_pointer FROM blob_scan_evidence WHERE sha=? AND version=?",
@@ -299,18 +400,31 @@ class BlobScanner:
                 lfs_pointer = bool(pointer)
         return evidence, lfs_pointer
 
-    def _cached_filter(self, sha: str) -> _BlobFilter | None:
+    def _cached_legacy_filter(self, sha: str) -> _BlobFilter | None:
         row = self._db.execute(
             "SELECT mode, bitmap, lfs_pointer, digest FROM blob_scan_filters WHERE sha=? AND version=?",
-            (sha, self._filter_version),
+            (sha, self._legacy_filter_version),
         ).fetchone()
         if row is None:
             return None
         mode, bitmap, pointer, digest = row
-        if mode not in ("text", "binary") or not isinstance(bitmap, bytes) or len(bitmap) not in {size for _, size in _FILTER_SIZES} or pointer not in (0, 1):
+        if mode not in ("text", "binary") or not isinstance(bitmap, bytes) or len(bitmap) not in _LEGACY_FILTER_SIZES or pointer not in (0, 1):
             return None
         filter_ = _BlobFilter(mode, bitmap, bool(pointer))
-        return filter_ if filter_.digest(sha, self._filter_version) == digest else None
+        return filter_ if filter_.digest(sha, self._legacy_filter_version) == digest else None
+
+    def _cached_published_filter(self, sha: str) -> _PublishedFilter | None:
+        row = self._db.execute(
+            "SELECT flags, bitmap, short_mask, digest FROM blob_scan_published_filters WHERE sha=? AND version=?",
+            (sha, self._published_filter_version),
+        ).fetchone()
+        if row is None:
+            return None
+        flags, bitmap, short_mask, digest = row
+        if not _valid_published_filter(flags, bitmap, short_mask):
+            return None
+        filter_ = _PublishedFilter(flags, bitmap, short_mask)
+        return filter_ if filter_.digest(sha, self._published_filter_version) == digest else None
 
     def scan(self, api: Callable[[str], Any], sha: str) -> dict[str, dict[str, Any]]:
         """Scan a GitBlob JSON response, or exact raw bytes from a pinned read."""
@@ -323,11 +437,13 @@ class BlobScanner:
                 if waiting is None:
                     evidence, pointer = self._cached(sha)
                     missing = [query for query in self._queries if query not in evidence]
-                    cached_filter = self._cached_filter(sha) if missing else None
-                    if cached_filter is not None:
-                        pointer = cached_filter.lfs_pointer
+                    published = self._cached_published_filter(sha) if missing else None
+                    legacy = self._cached_legacy_filter(sha) if missing and (published is None or not published.bitmap) else None
+                    filters = [filter_ for filter_ in (published, legacy) if filter_ is not None]
+                    if filters:
+                        pointer = filters[0].lfs_pointer
                         for query in missing:
-                            if cached_filter.excludes(query):
+                            if any(filter_.excludes(query) for filter_ in filters):
                                 evidence[query] = {"count": 0, "snippets": []}
                                 self._stats["blob_filter_negatives"] += 1
                         missing = [query for query in missing if query not in evidence]
@@ -345,17 +461,14 @@ class BlobScanner:
             source = _text(raw)
             scanned = _binary_evidence(raw, missing) if source is None else _text_evidence(source, missing)
             pointer = _is_lfs_pointer(raw)
-            filter_ = _build_filter(raw, source, pointer) if cached_filter is None else None
+            filter_ = _build_published_filter(raw, source, pointer) if published is None and len(raw) <= MAX_PUBLISHED_FILTER_BYTES else None
             with self._lock, self._db:
                 self._db.executemany(
                     "INSERT OR IGNORE INTO blob_scan_evidence VALUES (?, ?, ?, ?, ?, ?)",
                     ((sha, self._matcher_version, query, item["count"], json.dumps(item["snippets"]), pointer) for query, item in scanned.items()),
                 )
                 if filter_ is not None:
-                    self._db.execute(
-                        "INSERT OR REPLACE INTO blob_scan_filters VALUES (?, ?, ?, ?, ?, ?)",
-                        (sha, self._filter_version, filter_.mode, filter_.bitmap, filter_.lfs_pointer, filter_.digest(sha, self._filter_version)),
-                    )
+                    self._db.execute(_UPSERT_PUBLISHED_FILTER, self._published_row(sha, filter_))
                 self._stats["lfs_pointer_scans"] += pointer
             return evidence | scanned
         finally:
