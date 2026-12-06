@@ -214,7 +214,7 @@ class BlobScannerTests(unittest.TestCase):
                 )
 
     def test_short_queries_and_unusable_filters_use_exact_search(self):
-        for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(9000), "unseen_kernel"), (b"X" * (MAX_PUBLISHED_FILTER_BYTES + 1), "unseen_kernel")):
+        for raw, query in ((b"known declarations", "zz"), (random.Random(1).randbytes(65000), "unseen_kernel"), (b"X" * (MAX_PUBLISHED_FILTER_BYTES + 1), "unseen_kernel")):
             with self.subTest(size=len(raw), query=query), TemporaryDirectory() as temporary:
                 path = Path(temporary) / "cache.sqlite3"
                 sha, payload = blob(raw)
@@ -271,6 +271,17 @@ class BlobScannerTests(unittest.TestCase):
             api = Mock(return_value=payload)
             self.assertEqual(scanner.scan(api, sha)[query]["count"], 1)
             api.assert_called_once_with(f"git/blobs/{sha}")
+
+    def test_dense_complete_bitmap_still_filters_without_losing_matches(self):
+        query = "rare_vision_alias"
+        raw = random.Random(42).randbytes(4096 - len(query)) + query.encode("ascii")
+        flags, bitmap, short_mask = build_published_filter(raw)
+        self.assertEqual(len(bitmap), 256)
+        self.assertGreater(sum(byte.bit_count() for byte in bitmap), len(bitmap) * 6)
+        with BlobScanner(None, [query]) as scanner:
+            sha, _ = blob(raw)
+            scanner.install_published_filters([(sha, flags, bitmap, short_mask)])
+            self.assertGreater(scanner.scan(lambda _: raw, sha)[query]["count"], 0)
 
     def test_large_published_bitmap_preserves_a_match_at_the_end_of_the_blob(self):
         raw = b"X" * (2 * 1024 * 1024 + 1) + b"target_kernel_near_end"

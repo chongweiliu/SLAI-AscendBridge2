@@ -122,6 +122,7 @@ def _published_bitmap(value: bytes) -> bytes:
         return b""
     bitmap = bytearray(size)
     mask = size * 8 - 1
+    saturation = (size * 8 * 985 + 999) // 1000
     filled = 0
     for gram in _gram_hashes(value):
         slot, offset = divmod(gram & mask, 8)
@@ -129,7 +130,7 @@ def _published_bitmap(value: bytes) -> bytes:
         if not bitmap[slot] & bit:
             bitmap[slot] |= bit
             filled += 1
-            if filled >= size * 6:
+            if filled >= saturation:
                 # A partial bitmap cannot provide negative evidence.
                 return b""
     return bytes(bitmap)

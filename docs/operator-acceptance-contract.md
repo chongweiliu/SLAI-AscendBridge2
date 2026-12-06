@@ -92,7 +92,7 @@ python scripts/import_gitcode_source_index.py \
   --source-checkpoint .cache/operator-source-scan.sqlite3
 ```
 
-也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。每轮照常枚举仓库并核对 HEAD。
+也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。适配机可用 `--source-checkpoint` 将 SQLite 放在本地盘，减少共享文件系统上的随机读取。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。每轮照常枚举仓库并核对 HEAD。
 
 进入自研前先校验搜索报告。
 
