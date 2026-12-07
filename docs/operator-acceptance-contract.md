@@ -83,6 +83,18 @@ python scripts/build_gitcode_source_index.py \
   --output "$INDEX_PACKAGE_DIR"
 ```
 
+首次覆盖两个社区时，依次固定清单、逐仓构建与全量合并。保留清单和逐仓分片，用同一份清单重跑采集可续用已完成仓库。合并必须覆盖清单中的每一仓，并跨仓按 Git 对象去重。此流程在独立构建机运行。
+
+```bash
+python scripts/pin_gitcode_source_inventory.py --output "$BUILD_DIR/inventory.json"
+python scripts/collect_gitcode_source_indexes.py \
+  --inventory "$BUILD_DIR/inventory.json" --packages "$BUILD_DIR/repositories" \
+  --scratch-dir "$BUILD_SCRATCH" --workers 8
+python scripts/merge_gitcode_source_indexes.py \
+  --inventory "$BUILD_DIR/inventory.json" --packages "$BUILD_DIR/repositories" \
+  --scratch-dir "$BUILD_SCRATCH" --output "$INDEX_PACKAGE_DIR" --prefix-chars 1
+```
+
 下载并解包 Release 分片后，从可信发布渠道取得 `manifest.json` 的 SHA-256，再导入本地检查点。导入会核对清单摘要、分片摘要、匹配版本和 Git 树对象。一份包成功导入后，后续模型任务直接使用同一个检查点。
 
 ```bash
