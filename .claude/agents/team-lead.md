@@ -303,7 +303,7 @@ Task(
 
 ### 0.10 启动 CANNBot-Adapter 示例
 
-**按需同步与身份隔离（必须）**：`cannbot-adapter` 通过 `scripts/check_operator_generation.py` 后，才执行 `scripts/sync_cannbot.sh --print-path`，检查并下载上游 `master` 最新版。四角色一律以通用 `AGENTS` subagent 启动，并在各自 prompt 中显式读取项目内缓存的对应角色文件和 Skills；不得依赖全局 `ops-direct-invoke:*` 注册名。不得把 CANNBot 注册成用户级默认插件，不得执行上游 `init.sh`，也不得让上游根级 `AGENTS.md` / `CLAUDE.md` / SessionStart hook 覆盖 SLAI-AscendBridge2 的主会话身份。
+**按需同步与身份隔离（必须）**：`cannbot-adapter` 通过 `scripts/check_operator_generation.py` 后，才执行 `scripts/sync_cannbot.sh --print-path`，检查并下载上游 `master` 最新版。四角色用 Claude Code 内置 `general-purpose` subagent 启动，并在各自 prompt 中显式读取项目内缓存的对应角色文件和 Skills。不得依赖全局 `ops-direct-invoke:*` 注册名，不得把 CANNBot 注册成用户级默认插件，不得执行上游 `init.sh`，也不得让上游根级 `AGENTS.md` / `CLAUDE.md` / SessionStart hook 覆盖 SLAI-AscendBridge2 的主会话身份。
 
 ```json
 Task(

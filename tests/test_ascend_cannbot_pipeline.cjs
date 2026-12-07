@@ -121,6 +121,11 @@ test('hard gap gates CANNBot, then resumes the original adaptation before benchm
   assert.ok(call('cannbot-generation-gate').prompt.includes(command))
   assert.equal(call('cannbot-source').agentType, 'cannbot-adapter')
   assert.ok(call('cannbot-source').prompt.includes(command + ' &&\n"$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path'))
+  for (const role of ['arch', 'walk', 'dev', 'rev']) {
+    const roleCall = call(role + ':' + operator)
+    assert.equal(roleCall.agentType, 'general-purpose')
+    assert.ok(roleCall.prompt.includes('/.cache/cannbot/snapshots/' + commit + '/.slai-upstream-version'))
+  }
   assert.ok(call('adapt-resume').prompt.includes('list_adaptation_tasks --status in_progress'))
   assert.ok(call('adapt-resume').prompt.includes('--stage adaptation --model-id'))
   assert.ok(call('adapt-resume').prompt.includes('list_adaptation_tasks --status completed'))

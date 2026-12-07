@@ -135,23 +135,23 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 
 ### 1.2 cannbot 4 角色子流程（每个算子独立走一遍）
 
-生成前检查通过并记录固定快照后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个通用 `AGENTS` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
+生成前检查通过并记录固定快照后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个 Claude Code 内置 `general-purpose` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
 
-1. **Architect**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-architect.md`）
+1. **Architect**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-architect.md`）
    - 输入：算子数学定义、数据类型、形状约束、参考 CUDA 实现
    - 产出：`operators/<op>/docs/DESIGN.md` + `PLAN.md`
    - 必须先读 `$CANNBOT_ROOT/plugins-official/ops-direct-invoke/workflows/task-prompts.md` 对应 Step 的 prompt 模板，禁止自行编造 prompt
 
-2. **Design Reviewer**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-design-reviewer.md`）
+2. **Design Reviewer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-design-reviewer.md`）
    - 独立审查 Architect 设计，产出 `WALKTHROUGH.md` 质疑清单
    - Architect 回应质疑后进入下一步
 
-3. **Developer**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-developer.md`）
+3. **Developer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-developer.md`）
    - 实现 `op_kernel/*.asc` + `op_host/*` + `op_extension/*`
    - 编译产出 `build/lib<op>_ops.so`
    - 跑 `scripts/test_torch.py` 单测，修复循环
 
-4. **Reviewer**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-reviewer.md`）
+4. **Reviewer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-reviewer.md`）
    - 独立构建验证 + 100 分制评分 + 精度验证
    - 使用真实 pretrained 权重完成至少 50 个样本的 op-vs-golden fuzz，覆盖实际 dtype、实际与边界 shape、非连续输入、当前 stream 和至少 50 次连续调用
    - 记录样本数、dtype/shape 列表、MERE/MARE/max_abs_error 等实测值，不接受单一 `precision_verified=true` 作为证据

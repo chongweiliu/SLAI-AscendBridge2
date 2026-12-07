@@ -749,19 +749,19 @@ if (gap.has_gap && ascendOps.length > 0) {
   const cannbotResults = await pipeline(
     ascendOps,
     function (op) {
-      return agent(archPrompt(op), { agentType: 'AGENTS', schema: ARCH_SCHEMA, phase: 'CannbotDev', label: 'arch:' + op.op_name })
+      return agent(archPrompt(op), { agentType: 'general-purpose', schema: ARCH_SCHEMA, phase: 'CannbotDev', label: 'arch:' + op.op_name })
     },
     function (architect, op) {
       if (!passedRole(architect, op)) return null
-      return agent(walkPrompt(op), { agentType: 'AGENTS', schema: WALK_SCHEMA, phase: 'CannbotDev', label: 'walk:' + op.op_name })
+      return agent(walkPrompt(op), { agentType: 'general-purpose', schema: WALK_SCHEMA, phase: 'CannbotDev', label: 'walk:' + op.op_name })
     },
     function (designReview, op) {
       if (!passedRole(designReview, op) || designReview.blocking_issues !== 0) return null
-      return agent(devPrompt(op), { agentType: 'AGENTS', schema: DEV_SCHEMA, phase: 'CannbotDev', label: 'dev:' + op.op_name })
+      return agent(devPrompt(op), { agentType: 'general-purpose', schema: DEV_SCHEMA, phase: 'CannbotDev', label: 'dev:' + op.op_name })
     },
     async function (developer, op) {
       if (!passedRole(developer, op) || developer.tests_pass !== true) return null
-      const review = await agent(reviewPrompt(op), { agentType: 'AGENTS', schema: CANNBOT_REVIEW_SCHEMA, phase: 'CannbotDev', label: 'rev:' + op.op_name })
+      const review = await agent(reviewPrompt(op), { agentType: 'general-purpose', schema: CANNBOT_REVIEW_SCHEMA, phase: 'CannbotDev', label: 'rev:' + op.op_name })
       return passedRole(review, op) ? review : null
     }
   )
