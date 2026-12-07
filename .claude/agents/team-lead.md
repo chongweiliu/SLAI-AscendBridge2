@@ -303,7 +303,7 @@ Task(
 
 ### 0.10 启动 CANNBot-Adapter 示例
 
-**按需同步与身份隔离（必须）**：`cannbot-adapter` 完成原生算子和社区方案判定、确认必须进入 CANNBot 生成阶段后，才执行 `scripts/sync_cannbot.sh --print-path`，检查并下载上游 `master` 最新版。四角色一律以通用 `AGENTS` subagent 启动，并在各自 prompt 中显式读取项目内缓存的对应角色文件和 Skills；不得依赖全局 `ops-direct-invoke:*` 注册名。不得把 CANNBot 注册成用户级默认插件，不得执行上游 `init.sh`，也不得让上游根级 `AGENTS.md` / `CLAUDE.md` / SessionStart hook 覆盖 SLAI-AscendBridge2 的主会话身份。
+**按需同步与身份隔离（必须）**：`cannbot-adapter` 通过 `scripts/check_operator_generation.py` 后，才执行 `scripts/sync_cannbot.sh --print-path`，检查并下载上游 `master` 最新版。四角色一律以通用 `AGENTS` subagent 启动，并在各自 prompt 中显式读取项目内缓存的对应角色文件和 Skills；不得依赖全局 `ops-direct-invoke:*` 注册名。不得把 CANNBot 注册成用户级默认插件，不得执行上游 `init.sh`，也不得让上游根级 `AGENTS.md` / `CLAUDE.md` / SessionStart hook 覆盖 SLAI-AscendBridge2 的主会话身份。
 
 ```json
 Task(
@@ -322,9 +322,9 @@ Task(
 
 1. adapter 在真实 NPU 执行中确认硬缺口后发送 `result=blocked_by_operator_gap`。npu-optimizer 通过 L1 和复测确认 CPU 回退或性能缺口后发送 `result=performance_operator_gap`。两类报告均包含 `model_id`、`adaptation_path`、`operator`、`gap_artifact=operators/<operator>/operator_gap.json` 和 `caller`。待确认的线索留在原任务继续诊断。
 2. 核对报告的模型、路径和 caller 与当前任务一致，并运行 `uv run python scripts/check_operator_gap.py --adapt <adaptation_path> --operator <operator>`。证据齐备后按需启动 cannbot-adapter，带原定位字段和写入边界派发 `action=fix_operator_gap` 或 `action=fix_perf_operator_gap`。同一模型、阶段、算子只协调一项在途修复。原任务等待回传期间保留 owner 和心跳。
-3. cannbot-adapter 先复现，再依次验证标准 PyTorch、单一原生 torch_npu 接口和社区方案。社区检索完整且未找到兼容方案时才进入 CANNBot 自研。
+3. cannbot-adapter 先复现，再依次验证标准 PyTorch、单一原生 torch_npu 接口和社区方案。需要自研时按 [算子验收契约](../../docs/operator-acceptance-contract.md#生成前检查) 留存 `generation_ready.json`，用派发任务的模型、阶段及算子通过生成前检查，再同步快照和启动角色。Adaptation 硬缺口可在阶段完成前派发，修复后须由原 adapter 复验。
 4. cannbot-adapter 回报 `result=operator_patch_ready` 后，向原 caller 发送 `action=verify_operator_patch`，附定位字段、方法、启用方式和验证工件。在原模型路径验收成功后，由 caller 回报 `result=operator_gap_fixed` 及 `acceptance.json`。核对定位字段与原任务吻合，再运行 `uv run python scripts/check_operator_acceptance.py --adapt <adaptation_path> --stage <original_stage> --model-id <model_id> --operator <operator>` 确认单项证据。该阶段正常完成时由看板检查所有相关算子。
-5. 收到 `search_incomplete`、`operator_gap_unconfirmed`、`operator_patch_failed` 时，保留现场和工件，通知原 caller 补证、修复或复验。需等待外部条件时按该阶段现行流程回到 `pending`，在原因里记录缺口工件及续跑条件。`operator_gap_unresolvable` 仍按实际不适用证据和阶段规则处理。
+5. 收到 `search_incomplete`、`operator_gap_unconfirmed`、`operator_generation_not_ready`、`operator_patch_failed` 时，保留现场和工件，通知原 caller 补证、修复或复验。需等待外部条件时按该阶段现行流程回到 `pending`，在原因里记录缺口工件及续跑条件。`operator_gap_unresolvable` 仍按实际不适用证据和阶段规则处理。
 
 ### 0.11 关键概念对比
 

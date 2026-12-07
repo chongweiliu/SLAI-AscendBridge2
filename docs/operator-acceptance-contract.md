@@ -106,13 +106,6 @@ python scripts/import_gitcode_source_index.py \
 
 也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。适配机可用 `--source-checkpoint` 将 SQLite 放在本地盘，减少共享文件系统上的随机读取。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。每轮照常枚举仓库并核对 HEAD。
 
-进入自研前先校验搜索报告。
-
-```bash
-python scripts/check_operator_acceptance.py --adapt adaptations/<model> --operator example_op \
-  --community-report operators/example_op/community_search.json
-```
-
 最终验收
 
 ```bash
@@ -146,6 +139,30 @@ python scripts/check_operator_acceptance.py --adapt adaptations/<model>
 ```bash
 python scripts/check_operator_gap.py --adapt adaptations/<model> --operator example_op
 ```
+
+### 生成前检查
+
+团队模式和独立工作流都先完成原生和社区判定。只在确认需要自研时，把以下证据写入 `operators/<op>/generation_ready.json`，并在同步 CANNBot 和启动 Architect 前运行同一检查。
+
+```bash
+python3 scripts/check_operator_generation.py --adapt adaptations/<model> \
+  --operator example_op --model-id org/model --stage adaptation
+```
+
+| 字段 | 内容 |
+| --- | --- |
+| `contract_version`, `model_id`, `operator`, `stage` | 版本为 `1`。模型、阶段和算子须与派发任务及 `operator_gap.json` 一致。 |
+| `gap_sha256`, `community_report_sha256` | `operator_gap.json` 和同目录 `community_search.json` 的文件 SHA-256。报告更新后需复核受影响的证据。 |
+| `reproduction_artifact` | 本次复现 JSON 的路径。记录 `contract_version=1`、`model_id`、`operator`、`stage`、`gap_sha256` 及原缺口的 `command`、`callsite`、`device`。`outcome` 对应原缺口的 `kind`。`exit_code` 和 `log` 来自实际执行。硬缺口需记录目标调用实际返回的不支持错误 `operator_error`。复现脚本捕获该错误后正常退出时，额外写 `failure_captured=true`。性能复测以零退出记录，并保存 `trace`。CPU 回退另填实测 `fallback_tag`，值为 `explicit_cpu_fallback` 或 `npu_to_cpu_and_cpu_compute`。 |
+| `native_probes` | `torch_native` 和 `torch_npu` 各一项，记录所查 `api`、`disposition="rejected"`、排除 `reason` 和本地 `log`。没有等价 API 时，`api` 记录实际查过的接口或系列。 |
+| `community_candidates` | 完整 `--verify-sources` 报告中每个不同的 `(repository, revision, path, blob_sha)` 对应一项。记录同样的四个定位字段及 `disposition="rejected"`、`reason`、本地 `evidence`。同一文件的多个关键词命中合并为一项。完整报告零命中时填 `[]`。多项可以共用一份包含逐项结论的核查记录。 |
+| `reference` | `implementation_source`、`golden_implementation`、`call_contract` 分别指向原实现、精度对照实现和模型的实际调用契约。 |
+
+生成准备工件的引用均相对 adaptation 目录，并位于对应的 `operators/<op>/` 下。性能缺口的 `baseline.artifact` 沿用原缺口字段，可放在该 adaptation 内其他目录。基线 JSON 必须记录同一模型和算子，并与缺口报告的实测 `wall_clock_s` 一致。检查器校验提交的工件，复现和探测命令由 adaptation 的 Ascend 环境执行。
+
+生成前检查通过后才能同步 CANNBot。适配阶段的硬缺口以 `blocked_by_operator_gap` 进入排查，原 adapter 集成补丁后必须重跑原 NPU 调用、通过验收并完成 Adaptation，流程才会进入 Benchmark。
+
+### 原模型验收
 
 每个新缺口要有同目录的 `acceptance.json`，其中 `contract_version=1`，并与缺口报告的 `model_id`、`operator`、`stage` 一致。所有工件路径均相对于 adaptation 目录。原 caller 完成验证后记录以下字段：
 

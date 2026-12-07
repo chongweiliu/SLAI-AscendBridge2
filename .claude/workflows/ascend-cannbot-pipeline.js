@@ -135,11 +135,14 @@ const ENV_SCHEMA = {
 const ADAPTATION_SCHEMA = {
   type: 'object',
   properties: {
-    status: { type: 'string', enum: ['completed', 'skipped', 'needs_authorization', 'not_applicable'] },
+    status: { type: 'string', enum: ['completed', 'pending', 'blocked_by_operator_gap', 'skipped', 'needs_authorization', 'not_applicable'] },
     adaptation_path: { type: 'string' },
     notes: { type: 'string' },
     dry_run_passed: { type: 'boolean' },
     failure_reason: { type: 'string' },
+    blocked_operators: { type: 'array', items: { type: 'string' } },
+    verified_operators: { type: 'array', items: { type: 'string' } },
+    original_npu_passed: { type: 'boolean' },
   },
   required: ['status', 'adaptation_path', 'notes'],
   additionalProperties: false,
@@ -158,7 +161,7 @@ const GAP_SCHEMA = {
           op_name: { type: 'string' },
           math: { type: 'string' },
           gap_type: { type: 'string', enum: ['precision', 'performance', 'missing'] },
-          decision: { type: 'string', enum: ['ascend_c', 'shim', 'skip', 'search_incomplete'] },
+          decision: { type: 'string', enum: ['ascend_c', 'reuse', 'shim', 'skip', 'search_incomplete'] },
           rationale: { type: 'string' },
           ub_limit: { type: 'string' },
           precision_req: { type: 'string' },
@@ -183,6 +186,30 @@ const GAP_SCHEMA = {
     },
   },
   required: ['has_gap', 'candidates'],
+  additionalProperties: false,
+}
+
+const GENERATION_GATE_SCHEMA = {
+  type: 'object',
+  properties: {
+    checked_operators: { type: 'array', items: { type: 'string' } },
+    success: { type: 'boolean' },
+    notes: { type: 'string' },
+  },
+  required: ['checked_operators', 'success', 'notes'],
+  additionalProperties: false,
+}
+
+const ADAPTATION_GATE_SCHEMA = {
+  type: 'object',
+  properties: {
+    checked_operators: { type: 'array', items: { type: 'string' } },
+    model_id: { type: 'string' },
+    adaptation_path: { type: 'string' },
+    success: { type: 'boolean' },
+    notes: { type: 'string' },
+  },
+  required: ['checked_operators', 'model_id', 'adaptation_path', 'success', 'notes'],
   additionalProperties: false,
 }
 
@@ -344,6 +371,20 @@ const SYNC_SCHEMA = {
 
 const BOARD = '$PROJECT_ROOT/.venv/bin/python $PROJECT_ROOT/scripts/board_ops.py'
 
+function shellArg(value) {
+  return "'" + value.replace(/'/g, "'\"'\"'") + "'"
+}
+
+function validOperatorNames(names) {
+  return Array.isArray(names) && names.length > 0 && new Set(names).size === names.length &&
+    names.every(function (name) { return typeof name === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name) })
+}
+
+function matchesOperatorNames(names, expected) {
+  return validOperatorNames(names) && names.length === expected.length &&
+    expected.every(function (name) { return names.includes(name) })
+}
+
 function commonPreamble(ctx) {
   const parts = [
     '【项目根目录】先执行 export PROJECT_ROOT=$(git rev-parse --show-toplevel) 确认。',
@@ -440,21 +481,22 @@ const adaptPrompt = [
         '5. 若 gate 失败：status=pending，failure_reason 记录原因，不修文件。',
       ].join('\n')
     : [
-        '1. 领任务：' + BOARD + ' assign_adaptation_task --agent_id adapter-1。从输出解析 adaptation_path=... 原样使用。',
+        '1. 领任务：' + BOARD + ' assign_adaptation_task --agent_id adapter-1。先核对返回的 model_id 等于 ' + shellArg(modelId) + '，再原样使用返回的 adaptation_path。领到其他模型或未领到时，返回 pending，勿克隆、运行或改写模型/适配文件。',
         '2. 克隆 ' + upstreamRepo + ' 进 adaptation_path/{repo}/，删除嵌套 .git/（.gitignore 加 **/{repo}/.git）。',
         '3. 写 pyproject.toml（含 ascend extra）、demo.py（支持 --dry-run）。',
         '4. 【custom-repo 检测】若非 standard transformers（无 modeling_*.py / 无 setup.py），按 CODEX_PATTERNS 的 custom-repo 处理：sys.path.insert 注入包，不 uv add；model_source_kind=custom_repo_*_checkpoint。',
         '5. 建 npu_patches/，优先复用现成 patch（参考已有 adaptation 的 npu_patches/）：conv_none、attention_torch_sdpa、o_voxel_npu、ovoxel_runtime、scatter_reduce→double scatter_add_、aclnnInplaceCopy 规避（torchvision Normalize 改手动 out-of-place）、.cuda()→input device、coords.long()、spatial_shape int64。',
         '6. 【CUDA 扩展降级】若模型含 CUDA C++ 扩展（如 o-voxel）且本机无 nvcc/aarch64，按 CODEX_PATTERNS 写 setup_cpu.py（CppExtension，排除 .cu，ext_cpu.cpp），CUDA-only 算子用纯 numpy/torch shim 补齐。',
         '7. healing loop：uv run python demo.py → 抓 Traceback → 自修，直到通过。',
+        '   若真实 NPU 调用可复现地因不支持算子中断，保留现有适配和任务 owner。对已确认的每个阻塞算子，在 operators/<op>/operator_gap.json 记录 stage=adaptation、kind=unsupported、原始命令、调用点、真实输入、环境与日志，并运行 scripts/check_operator_gap.py --adapt <path> --operator <op>。通过后返回 status=blocked_by_operator_gap、adaptation_path 和 blocked_operators（目录名），保持 in_progress，不报 completed，也不要启动 CANNBot。',
         '8. gate：adaptation/scripts/check_adaptation.py 通过；output.txt 必须含 [Run] Output: / [Success]，不得含 "Falling back to simpler validation"。',
         '9. 完成后：' + BOARD + ' update_adaptation_status --model_id "' + modelId + '" --adaptation_status completed --adaptation_path <path> --adaptation_notes "<notes>"。',
         '边界：模型缓存仅 adaptation_path/models/，严禁项目根 models/。',
       ].join('\n'),
-  '返回 schema：status / adaptation_path / notes / dry_run_passed / failure_reason。',
+  '返回 schema：status / adaptation_path / notes / dry_run_passed / failure_reason / blocked_operators。',
 ].join('\n')
 
-const adapt = await agent(adaptPrompt, {
+let adapt = await agent(adaptPrompt, {
   agentType: 'adapter',
   schema: ADAPTATION_SCHEMA,
   phase: 'Adaptation',
@@ -463,21 +505,40 @@ const adapt = await agent(adaptPrompt, {
 
 ctx.adaptation_path = adapt.adaptation_path || ctx.adaptation_path
 
-if (adapt.status !== 'completed') {
+const hardGap = !REPLAY && adapt.status === 'blocked_by_operator_gap'
+if (adapt.status !== 'completed' && !hardGap) {
   log('Adaptation 非 completed：status=' + adapt.status + '，落库收口，终止主流程。')
   return { model_id: modelId, stage: 'Adaptation', status: adapt.status, adapt }
 }
-log('Adaptation 完成：path=' + adapt.adaptation_path)
+const blockedOperators = hardGap ? adapt.blocked_operators : []
+if (hardGap && (!adapt.adaptation_path || !validOperatorNames(blockedOperators))) {
+  return { model_id: modelId, stage: 'Adaptation', status: 'invalid_operator_gap_list', adapt }
+}
+const hardGapOwner = hardGap
+  ? '先用 ' + BOARD + ' list_adaptation_tasks --status in_progress 确认 ' + shellArg(modelId) +
+    '、' + shellArg(ctx.adaptation_path) + ' 仍归原 adapter-1。长操作用原 owner 的既有心跳机制；' +
+    '仅在确认该任务仍归 adapter-1 后刷新 ' + BOARD + ' heartbeat --id adapter-1 --status active --task ' +
+    shellArg('算子缺口 ' + modelId) + '。发现归属变化立即停止当前阶段，保留工件并上报，勿再领取或写入适配状态。'
+  : ''
+if (hardGap) {
+  log('Adaptation 等待算子补齐：' + blockedOperators.join(', '))
+} else {
+  log('Adaptation 完成：path=' + adapt.adaptation_path)
+}
 
 // ───────────────────────────── Stage 2: OperatorGap ─────────────────────────────
 
 phase('OperatorGap')
-log('OperatorGap: trace/profile 找 CPU fallback + 性能热点')
+const gapStage = hardGap ? 'adaptation' : 'optimization'
+log(hardGap ? 'OperatorGap: 复现适配阻塞算子' : 'OperatorGap: trace/profile 找 CPU fallback + 性能热点')
 
 const gapPrompt = [
   commonPreamble(ctx),
+  hardGapOwner,
   '',
-  '你是 adapter。任务：算子缺口分析（参考 .claude/skills/ascend-profiling）。',
+  hardGap
+    ? '你是 cannbot-adapter。team-lead 派发当前模型的 fix_operator_gap，只负责复现、排查和准备门禁证据。不得先行进入生成、同步 CANNBot 或读取其资产。'
+    : '你是 adapter。任务：算子缺口分析（参考 .claude/skills/ascend-profiling）。',
   REPLAY
     ? [
         '【REPLAY】不重跑 profile。只读现有工件重建候选清单：',
@@ -486,19 +547,23 @@ const gapPrompt = [
         '3. 不修改任何文件。',
       ].join('\n')
     : [
-        '1. 跑 trace / demo 或 accuracy_run 带 --profile-level L1，定位 CPU fallback 算子与性能热点。',
+        hardGap
+          ? '1. 只处理 Adaptation 已报告的算子：' + blockedOperators.join(', ') + '。逐个运行 scripts/check_operator_gap.py --adapt <path> --operator <op>，核对工件属于当前模型，然后在 adaptation 自己的 NPU 环境重跑工件原命令。必须为每个阻塞算子返回一项 gap_type=missing。无法确认、不能实现或只有 CPU fallback 时返回 skip，保留原因给原适配任务。'
+          : '1. 跑 trace / demo 或 accuracy_run 带 --profile-level L1，定位 CPU fallback 算子与性能热点。仅对确认的性能/回退缺口生成 stage=optimization 的 operator_gap.json，保留真实权重独立原路径基线和记录的复现命令。',
         '2. 先查标准 PyTorch 原生 NPU dispatch，再查 torch_npu 是否存在单一、公开、语义等价的原生接口。若没有这种接口，结论必须是 torch_npu_native_interface_found=false；禁止把多个 torch_npu 接口拼装后声称原生接口存在，也禁止采用这种拼装作为本阶段的算子补齐方案。',
         '3. 对每个缺口运行 scripts/search_operator_communities.py。查询词覆盖 aten 名、Python API、CUDA/Triton 名、模型函数名和语义同义词，先用默认索引搜索和逐项验证快速发现可复用实现。禁止 clone/fetch 社区仓库。',
         '   未确认可复用实现时，以相同查询词运行 --verify-sources --source-progress。脚本每轮重新枚举 Ascend 和 CANN 的公开仓库，核对最新默认分支 HEAD，仅复用已核验的不可变 Git 对象证据。相同模式与查询的旧报告可用 --resume-report。严格报告写到 operators/<op>/community_search.json，并用 scripts/check_operator_acceptance.py --community-report 校验。严格扫描或验收未完成时返回 search_incomplete。',
         '4. 产 ' + ctx.adaptation_path + '/operator_gap_report.md：逐项引用 community_search.json 中的仓库、commit 和命中链接；写明功能、输入/输出/语义、缺口类型、候选可用性、采用方案、UB 与精度约束。',
         '5. 【优先级，严格按序】标准 PyTorch 原生 NPU > 单一 torch_npu 原生接口 > CANN 官方/Ascend 社区现成算子 > C++ CppExtension 降级 > cannbot 新算子。cannbot 只在前述方案均不适用且社区全量搜索完成时才 decision=ascend_c。',
-        '6. 仅列真正值得 cannbot 补齐的算子。python shim 可接受则 decision=shim；无价值则 skip。decision=ascend_c 时 location 必须为 adaptation_local。',
+        '6. 可实测采用原生或社区实现时返回 decision=reuse，并在 rationale 引用采用证据和对应验收方法（torch_native、torch_npu、gitcode_community 或 ascend_community）。可接受 shim 时，只有非阻塞性能候选可返回 shim。无解则 skip。decision=ascend_c 时 location 必须为 adaptation_local。',
+        '7. 对每个 decision=ascend_c，按 docs/operator-acceptance-contract.md 生成 operators/<op>/generation_ready.json，绑定 operator_gap.json 和 community_search.json 的 SHA-256。收集原始命令复现 JSON 和日志，两项原生接口的实测及拒绝依据，社区每个唯一 (repository, revision, path, blob_sha) 候选的拒绝原因及证据文件，原实现、独立 golden 和调用契约。全部为当前算子真实证据。此阶段不得同步或读取 CANNBot。',
+        '   对硬缺口，复现 JSON 的 operator_error 记录目标调用实际报出的不支持错误。只有脚本捕获该错误后正常退出时，才同时记录 exit_code=0 和 failure_captured=true。',
       ].join('\n'),
   '返回 schema：has_gap / report_path / candidates[]。',
 ].join('\n')
 
 const gap = await agent(gapPrompt, {
-  agentType: 'adapter',
+  agentType: hardGap ? 'cannbot-adapter' : 'adapter',
   schema: GAP_SCHEMA,
   phase: 'OperatorGap',
   label: 'operator-gap',
@@ -513,13 +578,17 @@ if (unresolvedSearch.length > 0) {
 
 const ascendOps = gap.candidates.filter(function (c) { return c.decision === 'ascend_c' })
 const customOpNames = ascendOps.map(function (op) { return op.op_name })
-if (!REPLAY && ascendOps.length > 0 && (!gap.has_gap ||
-    new Set(customOpNames).size !== customOpNames.length ||
-    customOpNames.some(function (name) { return typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name) }))) {
+if (hardGap && (!gap.has_gap ||
+    !matchesOperatorNames(gap.candidates.map(function (op) { return op.op_name }), blockedOperators) ||
+    gap.candidates.some(function (op) { return op.gap_type !== 'missing' || !['ascend_c', 'reuse'].includes(op.decision) }))) {
+  return { model_id: modelId, stage: 'OperatorGap', status: 'operator_gap_unresolved', gap }
+}
+if (!REPLAY && ascendOps.length > 0 && (!gap.has_gap || !validOperatorNames(customOpNames))) {
   return { model_id: modelId, stage: 'OperatorGap', status: 'invalid_custom_operator_list', gap }
 }
 const invalidSearchOps = ascendOps.filter(function (op) {
-  return op.torch_npu_native_interface_found ||
+  return (!REPLAY && op.location !== 'adaptation_local') ||
+    op.torch_npu_native_interface_found ||
     op.torch_npu_composed_implementation_used ||
     !op.community_search_complete ||
     op.existing_community_implementation_found ||
@@ -561,26 +630,34 @@ if (gap.has_gap && ascendOps.length > 0) {
       return { model_id: modelId, stage: 'CannbotDev', status: 'operator_integration_failed', integration }
     }
   } else {
-    function matchesOperatorNames(names) {
-      return Array.isArray(names) && names.length === customOpNames.length &&
-        new Set(names).size === customOpNames.length &&
-        customOpNames.every(function (name) { return names.includes(name) })
-    }
-
-    const quotedPath = "'" + ctx.adaptation_path.replace(/'/g, "'\"'\"'") + "'"
-    const reportChecks = customOpNames.map(function (name) {
-      return 'python3 "$PROJECT_ROOT/scripts/check_operator_acceptance.py" --adapt ' + quotedPath +
-        ' --operator ' + name + ' --community-report operators/' + name + '/community_search.json'
-    })
-    const sourcePrompt = [
+    const generationChecks = customOpNames.map(function (name) {
+      return 'python3 "$PROJECT_ROOT/scripts/check_operator_generation.py" --adapt ' + shellArg(ctx.adaptation_path) +
+        ' --operator ' + shellArg(name) + ' --model-id ' + shellArg(modelId) + ' --stage ' + gapStage
+    }).join(' &&\n')
+    const gatePrompt = [
       commonPreamble(ctx),
       '',
+      '只读执行以下生成门禁命令。只把实际退出码为 0 的算子列入 checked_operators；全部通过才可返回 success=true。不得修改证据、同步 CANNBot 或读取其资产。',
+      generationChecks,
+    ].join('\n')
+    const gate = await agent(gatePrompt, {
+      agentType: 'adapter',
+      schema: GENERATION_GATE_SCHEMA,
+      phase: 'CannbotDev',
+      label: 'cannbot-generation-gate',
+    })
+    if (!gate || gate.success !== true || !matchesOperatorNames(gate.checked_operators, customOpNames)) {
+      return { model_id: modelId, stage: 'CannbotDev', status: 'operator_preflight_failed', gate }
+    }
+
+    const sourcePrompt = [
+      commonPreamble(ctx),
+      hardGapOwner,
+      '',
       '这是 team-lead 派发的自研准备任务。作为 cannbot-adapter，先用工具在项目根执行下方 shell 命令，再据实回传结果。',
-      '任一逐仓报告检查失败时停止，不得同步 CANNBot 或修改报告，success=false。仅把检查退出码为 0 的算子列入 checked_operators。',
-      'set -e',
-      ...reportChecks,
-      '"$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path',
-      '报告全部通过后只同步一次。读取同步命令输出的快照绝对路径及其中 .slai-upstream-version 的 commit。回传 checked_operators、snapshot_path、commit、success 和实际执行结果 notes。失败时尚未取得的路径和 commit 用空字符串。',
+      '整段命令须在同一次 shell 调用执行，保留 && 短路。任一生成门禁失败时停止，不得修改证据，success=false。仅把检查退出码为 0 的算子列入 checked_operators。',
+      generationChecks + ' &&\n"$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path',
+      '所有门禁通过后只同步一次。读取同步命令输出的快照绝对路径及其中 .slai-upstream-version 的 commit。回传 checked_operators、snapshot_path、commit、success 和实际执行结果 notes。失败时尚未取得的路径和 commit 用空字符串。',
       '后续四角色共用本次快照。禁止执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。',
     ].join('\n')
     const source = await agent(sourcePrompt, {
@@ -589,7 +666,7 @@ if (gap.has_gap && ascendOps.length > 0) {
       phase: 'CannbotDev',
       label: 'cannbot-source',
     })
-    if (!source || source.success !== true || !matchesOperatorNames(source.checked_operators) ||
+    if (!source || source.success !== true || !matchesOperatorNames(source.checked_operators, customOpNames) ||
         !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(source.commit) ||
         typeof source.snapshot_path !== 'string' || !source.snapshot_path.startsWith('/') ||
         !source.snapshot_path.endsWith('/.cache/cannbot/snapshots/' + source.commit)) {
@@ -604,7 +681,8 @@ if (gap.has_gap && ascendOps.length > 0) {
   }
 
   function roleSource(role) {
-    return '先核对只读快照 ' + source.snapshot_path + '/.slai-upstream-version 的 commit=' + source.commit +
+    return (hardGapOwner ? hardGapOwner + '\n' : '') +
+      '先核对只读快照 ' + source.snapshot_path + '/.slai-upstream-version 的 commit=' + source.commit +
       '，再读取同一快照下的 plugins-official/ops-direct-invoke/agents/ascendc-kernel-' + role +
       '.md 及所需模板与 Skills。读取失败或提交不匹配即停止。禁止再次同步、执行上游 init.sh、根级 AGENTS.md/CLAUDE.md 或 hooks。'
   }
@@ -618,8 +696,8 @@ if (gap.has_gap && ascendOps.length > 0) {
       '工作目录：' + operatorsDirFor(op),
       '算子数学定义：' + op.math,
       '缺口类型：' + op.gap_type + '；精度要求：' + (op.precision_req || '对齐 torch 参考实现') + '；UB 限制：' + (op.ub_limit || '默认 192KB') + '。',
-      '背景：该算子是模型 ' + modelId + ' 在 Ascend NPU 上的 CPU fallback / 性能瓶颈，需要补齐为 Ascend C 直调算子，注册为 torch.ops.npu.' + op.op_name + '。',
-      '设计前读取已核验的 ' + operatorsDirFor(op) + '/community_search.json，并获取上游 CUDA/Triton 原始实现、纯 Torch golden 和模型真实调用契约；在 operators/' + op.op_name + '/docs/TRIAGE.md 记录这些路径和 CANNBot 快照路径、commit。缺少任一项时 success=false。',
+      '背景：该算子是模型 ' + modelId + ' 在 Ascend NPU 上的' + (hardGap ? '适配硬缺口' : 'CPU fallback 或性能瓶颈') + '，需要补齐为 Ascend C 直调算子，注册为 torch.ops.npu.' + op.op_name + '。',
+      '设计前读取已核验的 ' + operatorsDirFor(op) + '/generation_ready.json，从 reference 使用已核验的原实现、独立 golden 和模型真实调用契约；在 operators/' + op.op_name + '/docs/TRIAGE.md 记录这些路径和 CANNBot 快照路径、commit。缺少任一项时 success=false。',
       '产出：DESIGN.md + PLAN.md（写入工作目录）。遵循 CANNBot 工作流规范。',
       '返回 schema：op_name / design_path / plan_path / success / notes。',
     ].join('\n')
@@ -695,20 +773,28 @@ if (gap.has_gap && ascendOps.length > 0) {
       Object.keys(r.metrics || {}).length > 0
   })
   log('CannbotDev: ' + okOps.length + '/' + ascendOps.length + ' 算子通过设计与精度审查')
-  if (!matchesOperatorNames(okOps.map(function (op) { return op.op_name }))) {
+  if (!matchesOperatorNames(okOps.map(function (op) { return op.op_name }), customOpNames)) {
     return { model_id: modelId, stage: 'CannbotDev', status: 'operator_validation_failed', passed: okOps.length, expected: ascendOps.length }
   }
 
   // 集成阶段
+  const reusePlans = gap.candidates.filter(function (op) { return op.decision === 'reuse' })
+    .map(function (op) { return op.op_name + '（' + op.rationale + '）' }).join(' / ')
   const integPrompt = [
     commonPreamble(ctx),
+    hardGapOwner,
     '',
     '你是 adapter。任务：把 cannbot 产出的算子集成进 ' + ctx.adaptation_path + '/npu_patches/cannbot_ops.py。',
     '已通过算子（torch_op_name）：' + okOps.map(function (o) { return o.op_name }).join(', '),
+    hardGap
+      ? (reusePlans ? '先接入以下原生或社区方案，解除同一轮的其他阻塞，再验证真实 pipeline：' + reusePlans : '')
+      : '这批算子来自 optimization 性能缺口。仅在具备相同输入和计时口径的 perf 路径启用，保持原 baseline 实现和工件独立。',
     '1. 写 cannbot_ops.py：CANNBOT_OPS 总开关 + 逐算子 CANNBOT_{OP} 覆盖，默认开启；加载各 .so，注册 torch.ops.npu.{op}。',
     '2. e2e 稳定性验证：在真实 pipeline 中多次调用（如 24 层 × 50 样本连续调用，含大 N/Cin/Co 配置），e2e_stable=true。',
-    '3. 若 kernel 实测慢于原方案或必须默认关闭，保留源码和设计文档，但 success=false；不得把禁用或 fallback 状态计为 operator_gap_fixed。',
-    '4. 每个算子生成 operators/<op>/acceptance.json，完整填写 search/reference/build/validation/integration 结构化证据，build.cannbot_commit 记录 ' + source.commit + '。运行 scripts/check_operator_acceptance.py --adapt ' + ctx.adaptation_path + ' 并通过。',
+    hardGap
+      ? '3. 必须命中各算子的新 NPU 执行路径并对齐输出；若禁用或发生 fallback，返回 success=false。'
+      : '3. 若 kernel 实测没有优于原方案或必须关闭，保留源码和设计文档，返回 success=false。',
+    '4. 每个算子生成 operators/<op>/acceptance.json，stage=' + gapStage + '，完整填写 search/reference/build/validation/integration 结构化证据，build.cannbot_commit 记录 ' + source.commit + '。逐算子运行 scripts/check_operator_acceptance.py --adapt ' + shellArg(ctx.adaptation_path) + ' --stage ' + gapStage + ' --model-id ' + shellArg(modelId) + ' --operator <op> 并通过。',
     '5. 把 .so 路径、torch_op_name、enabled_by_default 记入 notes。验收运行期间禁止 fallback。',
     '返回 schema：ops_integrated / loader_path / e2e_stable / e2e_calls / libraries_loaded / registrations_verified / fallback_used / acceptance_manifests / success / notes。',
   ].join('\n')
@@ -722,12 +808,61 @@ if (gap.has_gap && ascendOps.length > 0) {
   log('CannbotDev 集成：e2e_stable=' + integration.e2e_stable + ' ops=' + integration.ops_integrated.length)
   if (!integration.success || !integration.e2e_stable || integration.e2e_calls < 50 ||
       !integration.libraries_loaded || !integration.registrations_verified || integration.fallback_used ||
-      !matchesOperatorNames(integration.ops_integrated) || integration.acceptance_manifests.length !== ascendOps.length) {
+      !matchesOperatorNames(integration.ops_integrated, customOpNames) || integration.acceptance_manifests.length !== ascendOps.length) {
     return { model_id: modelId, stage: 'CannbotDev', status: 'operator_integration_failed', integration }
   }
   } // end non-REPLAY cannbot dev
 } else {
-  log('OperatorGap 无 ascend_c 算子，跳过 CannbotDev，直进 Benchmark')
+  log('OperatorGap 无 ascend_c 算子，跳过 CannbotDev')
+}
+
+if (hardGap) {
+  phase('Adaptation')
+  log('Adaptation: 用已选算子方案复跑原 NPU 调用')
+  const resumePrompt = [
+    commonPreamble(ctx),
+    hardGapOwner,
+    '',
+    '你是原适配任务的 adapter。继续当前 in_progress 任务，保留已有文件和 owner，不再领取任务。',
+    '以下方案逐一验证：' + gap.candidates.map(function (op) { return op.op_name + '=' + op.decision + '（' + op.rationale + '）' }).join(' / '),
+    '使用已集成的 CANNBot 算子，或将尚未集成的已选原生或社区实现接到原失败调用点。逐个在 adaptation 的 Ascend 环境重跑 operators/<op>/operator_gap.json 中原失败的模型调用，并对照参考输出。记录新 NPU 路径的调用、精度和零回退证据。dry-run、CPU fallback 或仅跑算子单测均不得算通过。',
+    '逐算子完成 operators/<op>/acceptance.json，执行 scripts/check_operator_acceptance.py --adapt ' + shellArg(ctx.adaptation_path) + ' --stage adaptation --model-id ' + shellArg(modelId) + ' --operator <op>。再跑 check_adaptation.py 检查整个适配。',
+    '所有原调用及门禁通过后，复核原 owner 仍持有任务才执行 ' + BOARD + ' update_adaptation_status --model_id ' + shellArg(modelId) + ' --adaptation_status completed --adaptation_path ' + shellArg(ctx.adaptation_path) + '，再用 ' + BOARD + ' list_adaptation_tasks --status completed 回读并核对模型和路径。否则保持任务未完成，返回失败原因；若发现新硬缺口则记录工件和 blocked_operators。',
+    '只有实际通过原失败的模型 NPU 调用才返回 original_npu_passed=true，verified_operators 只列通过原调用及单算子验收的目录名。',
+  ].join('\n')
+  adapt = await agent(resumePrompt, {
+    agentType: 'adapter',
+    schema: ADAPTATION_SCHEMA,
+    phase: 'Adaptation',
+    label: 'adapt-resume',
+  })
+  if (adapt.status !== 'completed' || adapt.adaptation_path !== ctx.adaptation_path ||
+      adapt.original_npu_passed !== true || !matchesOperatorNames(adapt.verified_operators, blockedOperators)) {
+    return { model_id: modelId, stage: 'Adaptation', status: 'operator_adaptation_unverified', adapt }
+  }
+  const acceptanceChecks = blockedOperators.map(function (op) {
+    return 'python3 "$PROJECT_ROOT/scripts/check_operator_acceptance.py" --adapt ' + shellArg(ctx.adaptation_path) +
+      ' --stage adaptation --model-id ' + shellArg(modelId) + ' --operator ' + shellArg(op)
+  })
+  const verifyPrompt = [
+    commonPreamble(ctx),
+    '',
+    '只读核验适配补齐结果。依次执行以下命令，不修改工件、看板或重新领任务。',
+    ...acceptanceChecks,
+    BOARD + ' list_adaptation_tasks --status completed',
+    '每条算子命令退出码为 0 才将其列入 checked_operators。只在全部通过，且从同一条 completed 记录实际读取到 model_id=' +
+      shellArg(modelId) + '、adaptation_path=' + shellArg(ctx.adaptation_path) + ' 时返回 success=true。回传实际读取的 model_id 和 adaptation_path，未找到则用空字符串。',
+  ].join('\n')
+  const verified = await agent(verifyPrompt, {
+    agentType: 'team-lead',
+    schema: ADAPTATION_GATE_SCHEMA,
+    phase: 'Adaptation',
+    label: 'adapt-resume-verify',
+  })
+  if (!verified || verified.success !== true || verified.model_id !== modelId ||
+      verified.adaptation_path !== ctx.adaptation_path || !matchesOperatorNames(verified.checked_operators, blockedOperators)) {
+    return { model_id: modelId, stage: 'Adaptation', status: 'operator_adaptation_unverified', adapt, verified }
+  }
 }
 
 // ───────────────────────────── Stage 4: Benchmark ─────────────────────────────
@@ -748,10 +883,12 @@ const benchPrompt = [
         '4. 若通过：' + BOARD + ' update_benchmark_status --model_id "' + modelId + '" --benchmark_status completed --notes "replay: codex 工件通过 check_accuracy_run"。',
       ].join('\n')
     : [
-        '1. 领任务：' + BOARD + ' assign_benchmark_task --agent_id benchmark-runner-1。',
+        '1. 领任务：' + BOARD + ' assign_benchmark_task --agent_id benchmark-runner-1。先核对返回的 model_id 和 adaptation_path 属于 ' + shellArg(modelId) + '，未领到该模型时返回 pending，不运行或写工件。',
         '2. 生成并运行 accuracy_run.py（--use-pretrained 加载真实权重；--cpu 兜底）。产出 outputs_*.pt、benchmark_metrics_*.json、trace_*.json。',
         '3. 要求 num_samples>=50；不足则先用 scripts/dataset_mapping.py --model-id ' + modelId + ' --candidates 补候选数据集并重测。',
-        '4. 若 cannbot 已集成（' + (integration ? '是' : '否') + '），确保 accuracy_run 能加载 npu_patches/cannbot_ops.py 的 patch。',
+        hardGap && integration
+          ? '4. 保留已通过适配验收的 CANNBot 修复，确保 accuracy_run 能加载 npu_patches/cannbot_ops.py 的 patch。'
+          : '4. 保持 baseline 的原有模型路径。本次 workflow 中为 optimization 准备的补丁仅用于 perf，不在 accuracy_run 中启用。',
         '5. gate：benchmark/scripts/check_accuracy_run.py --adapt ' + ctx.adaptation_path + ' 通过。',
         '6. 完成后：' + BOARD + ' update_benchmark_status --model_id "' + modelId + '" --benchmark_status completed --notes "<notes>"。',
       ].join('\n'),
@@ -791,6 +928,9 @@ const optPrompt = [
     : [
         '1. 领任务：' + BOARD + ' assign_optimization_task --agent_id npu-optimizer-1。',
         '2. 先执行 benchmark/scripts/check_accuracy_run.py --adapt ' + ctx.adaptation_path + ' 核对 baseline 脚本；不通过先修 accuracy_run.py。',
+        !hardGap && integration
+          ? '   复用前序已通过验收的算子及 npu_patches/cannbot_ops.py，仅在 perf 路径启用。在正式优化口径下复测并保留独立 baseline。'
+          : '',
         '3. 写 accuracy_run_perf.py。先试 code patch（如 segment_reduce→scatter_add）；若更慢则 revert（实测 0.92× 已 revert）。',
         '4. 退 runtime_only（warmup + TASK_QUEUE_ENABLE=1）。',
         '5. 产 optimization_notes.json：',

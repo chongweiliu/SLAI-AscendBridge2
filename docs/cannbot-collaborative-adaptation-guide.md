@@ -1,7 +1,7 @@
 # CANNBot协同适配使用指导
 
-> CANNBot 不内置、不全局常驻。只有 `team-lead` 明确触发算子缺口协同时，
-> 才运行 `scripts/sync_cannbot.sh --print-path` 检查并下载上游 `master` 最新版。
+> `team-lead` 派发算子缺口后，先复现并排查原生和社区复用。确认需要自研且通过
+> [生成前检查](operator-acceptance-contract.md#生成前检查)，才运行 `scripts/sync_cannbot.sh --print-path` 检查和下载上游 `master` 最新版。
 > 下载目录位于本项目内部且被 Git 忽略的 `.cache/cannbot/`，不会下载到用户目录或项目外。普通 Claude Code 会话始终以
 > SLAI-AscendBridge2 为项目主体，不加载 CANNBot 的根级身份文件或启动 hook。
 
@@ -34,14 +34,11 @@ cannbot 协同适配是 SLAI-AscendBridge2 的算子缺口补齐机制：当模�
 适配 {model_id}，走 adapt→benchmark→optimize→business 全流程。
 
 该模型可能有 CUDA-only 算子缺口，遇缺口时走 CANNBot 协同适配：
-- adaptation 阶段：adapter 遇算子无法跑通 → 报 blocked_by_operator_gap
-  → 你派 cannbot-adapter 走三段式判定+4 角色生成 Ascend C 算子
-- optimization 阶段：npu-optimizer 发现 CPU 回退算子是性能瓶颈 → 报 perf 缺口
-  → 派 cannbot-adapter 生成算子提速
+- adaptation 阶段：adapter 在真实 NPU 调用确认硬缺口后报 blocked_by_operator_gap，由你派 cannbot-adapter 判定方案。补齐后由原 adapter 验收再完成适配。
+- optimization 阶段：npu-optimizer 复测确认 CPU 回退或性能瓶颈后报 performance_operator_gap，由你派 cannbot-adapter 判定方案。
 
 cannbot-adapter 流程见 `.claude/agents/cannbot-adapter.md`，方法论见
-`.claude/agent-memory/team-lead/cannbot_adaptation_methodology.md`。先获取算子参考源码（CUDA kernel + 纯 torch golden）
-再走 4 角色。
+`.claude/agent-memory/team-lead/cannbot_adaptation_methodology.md`。可复用的实现直接集成。走自研时先获取原实现、纯 torch golden 和模型调用契约，通过生成前检查再进入 4 角色流程。
 ```
 
 ### 提示词要素

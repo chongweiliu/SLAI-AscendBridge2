@@ -20,7 +20,7 @@ memory: project
 
 **核心方法论**：见 `.claude/agent-memory/team-lead/cannbot_adaptation_methodology.md`（通用层 vs 2D-to-3D 专属层 + 触发条件）。cannbot 是最后手段而非首选。
 
-**CANNBot 外部资产（强制默认）**：收到 team-lead 派发后先复现并完成原生、社区方案判定。每个算子任务确认进入自研分支后，同步一次 CANNBot 上游 `master`。同步命令返回 Git 忽略的 `.cache/cannbot/snapshots/<commit>/` 绝对路径，后续任务同步时会保留已发布的快照。本项目不内置 CANNBot，也不注册全局插件。
+**CANNBot 外部资产（强制默认）**：收到 team-lead 派发后先复现并完成原生、社区方案判定。每个算子任务通过 §1.1 的生成前检查后，同步一次 CANNBot 上游 `master`。同步命令返回 Git 忽略的 `.cache/cannbot/snapshots/<commit>/` 绝对路径，后续任务同步时会保留已发布的快照。本项目不内置 CANNBot，也不注册全局插件。
 
 **身份隔离（强制）**：CANNBot 是 SLAI-AscendBridge2 的受调度工具，不是项目主体。禁止执行上游 `init.sh`，禁止将 CANNBot 写入 `~/.claude/settings.json`，禁止加载缓存根目录的 `AGENTS.md` / `CLAUDE.md`，禁止启用其 SessionStart hook。只允许显式读取本任务所需的 `plugins-official/ops-direct-invoke/agents/*.md`、`workflows/task-prompts.md` 和 `ops/<skill>/SKILL.md`。无 `team-lead` 消息不得自行同步或启动 CANNBot。
 
@@ -95,8 +95,16 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
    - 把查询词、仓库 commit、代码链接和逐项采用或淘汰理由写入 TRIAGE.md / operator_gap_report.md。分页、版本核对、覆盖或接口未完成时，保留缺口和检索工件，上报 `search_incomplete` 等待续查
 
 3. **第三段：cannbot 生成新算子**
-   - 前两段都无法解决且逐仓检索已完成时，先从项目根运行 `python scripts/check_operator_acceptance.py --adapt <adaptation_path> --operator <op> --community-report operators/<op>/community_search.json`。检查通过并逐项排除候选后，才进入 CANNBot 自研。报告检查失败时按检索未完成处理
-   - 由你运行一次 `CANNBOT_ROOT="$("$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path)"`。新任务由此拿到上游 `master` 当时最新的提交快照
+   - 前两段都无法解决且逐仓检索已完成时，先完成 §1.1.5。按 [算子验收契约](../../docs/operator-acceptance-contract.md#生成前检查) 写 `operators/<op>/generation_ready.json`。记录本次 NPU 复现、两个原生路径的排除依据、完整搜索报告里的每一项候选处置，以及原实现、golden 和模型调用契约。`stage` 取原任务的 `adaptation` 或 `optimization`
+   - 把生成前检查与首次同步串在同一个 Bash 调用中。使用以下变量传入派发字段，任一检查失败都暂停生成和角色派发。已有快照的任务也先重验工件，再读取记录的固定版本
+
+     ```bash
+     python3 "$PROJECT_ROOT/scripts/check_operator_generation.py" --adapt "$adaptation_path" \
+       --operator "$operator" --model-id "$model_id" --stage "$stage" && \
+       CANNBOT_ROOT="$("$PROJECT_ROOT/scripts/sync_cannbot.sh" --print-path)"
+     ```
+
+   - 搜索覆盖或版本校验失败时回报 `search_incomplete`。复现或其他生成准备证据有缺项时分别回报 `operator_gap_unconfirmed` 或 `operator_generation_not_ready`，附检查输出和待补工件
    - 命令失败则上报 `team-lead`。成功后在 `TRIAGE.md` 写入快照绝对路径和 `$CANNBOT_ROOT/.slai-upstream-version` 中的上游 commit。恢复任务时从记录读取并核对同一个快照，快照缺失或版本不符时暂停回报，避免同一次算子修复混用版本
    - 进入 1.2 的 4 角色子流程
 
@@ -106,7 +114,7 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 
 ### 1.1.5 获取参考源码（Architect 之前必做，cannbot 4 角色的输入）
 
-确认走 cannbot 后，**先获取算子的参考实现源码**，作为 Architect 设计 + Developer 实现 + Reviewer 精度对照的依据。没有参考源码，4 角色就是无源之水（参考实现是 Architect 设计 + Developer 实现 + Reviewer 精度对照的依据）。
+排除原生和社区复用后，先获取算子的参考实现源码。生成前检查会核对参考工件。Architect 用它设计，Developer 用它实现，Reviewer 用 golden 验精度。
 
 需获取的源码（按优先级）：
 
@@ -116,20 +124,18 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
    - 用 `pip show <pkg>` / `find .venv -name "*.cu"` / 克隆官方 GitHub 仓库到 `adaptation_path/<repo>/`（删嵌套 .git）
 
 2. **纯 torch golden 实现**（精度对照基准）：
-   - 找上游库的 fallback 路径（如 上游库的纯 torch fallback 路径）
+   - 找上游库的纯 torch fallback 路径
    - 或手写参考实现，作为算子输出的 golden 对照
 
 3. **模型调用点上下文**（集成契约）：
    - 读模型源码里算子的调用点（输入/输出张量形状、dtype、是否非连续——见 §2.7 cannbot 算子按裸指针读不遵守 strides）
    - 确认算子在实际模型 config 下的参数（如 实际模型 config 参数（如 num_share、isBlockAggr 等））
 
-**产出**：把获取的参考源码路径 + 算子签名 + golden 实现位置写入 `operators/<op>/docs/TRIAGE.md`（三段式判定 + 参考源码清单），并保留 `operators/<op>/community_search.json`，供 Architect/Developer/Reviewer 共用。
-
-**重要**：参考源码是 4 角色的基础。Architect 基于它设计、Developer 对照它实现、Reviewer 用 golden 验精度。跳过这步会导致算子设计与原实现不符（曾出现的算子输出与 golden 契约不一致，没对齐参考契约）。
+**产出**：将参考实现和 golden 放在 `operators/<op>/` 下，在 `docs/TRIAGE.md` 记录来源和版本、算子签名及实际调用约束。将实现、golden 和调用契约的相对路径写入 `generation_ready.json`，供后续角色使用。
 
 ### 1.2 cannbot 4 角色子流程（每个算子独立走一遍）
 
-确认走 CANNBot 并获取参考源码（§1.1.5）后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个通用 `AGENTS` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
+生成前检查通过并记录固定快照后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个通用 `AGENTS` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
 
 1. **Architect**（`subagent_type="AGENTS"`，显式读取 `agents/ascendc-kernel-architect.md`）
    - 输入：算子数学定义、数据类型、形状约束、参考 CUDA 实现
@@ -183,7 +189,7 @@ notes={集成位置、启用方式、独立验证工件和模型复验命令}
 caller={原 adapter-N 或 npu-optimizer-N}
 ```
 
-原 caller 从真实模型路径独立确认补齐后，填写 `acceptance.json` 的集成验证证据并回报 `operator_gap_fixed`。若检索未完成、缺口无法复现或实现验证未通过，分别回报 `search_incomplete`、`operator_gap_unconfirmed` 或 `operator_patch_failed`，附同一组定位字段、失败证据及下一步。只有确认三段式均不适用时才回报 `operator_gap_unresolvable`。
+原 caller 从真实模型路径独立确认补齐后，填写 `acceptance.json` 的集成验证证据并回报 `operator_gap_fixed`。检索未完成、缺口无法复现、生成准备证据不足或实现验证未通过时，分别回报 `search_incomplete`、`operator_gap_unconfirmed`、`operator_generation_not_ready` 或 `operator_patch_failed`，附同一组定位字段、失败证据及下一步。只有确认三段式均不适用时才回报 `operator_gap_unresolvable`。
 
 ---
 
