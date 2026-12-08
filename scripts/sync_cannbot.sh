@@ -8,7 +8,7 @@ LEGACY_ROOT="${CACHE_PARENT}/cannbot-skills"
 UPSTREAM_REPO="${CACHE_PARENT}/upstream.git"
 SNAPSHOTS_DIR="${CACHE_PARENT}/snapshots"
 LATEST_FILE="${CACHE_PARENT}/latest-commit"
-UPSTREAM_URL="https://gitcode.com/cann/cannbot-skills.git"
+UPSTREAM_URL="https://gitcode.com/cann/cannbot.git"
 UPSTREAM_BRANCH="master"
 LOCK_DIR="${CACHE_PARENT}/.sync-lock"
 
@@ -63,10 +63,10 @@ acquire_lock() {
 
 cleanup() {
   if [ -n "${staging}" ]; then
-    rm -rf -- "${staging}"
+    rm -rf -- "${staging}" 2>/dev/null || true
   fi
-  rm -f -- "${LOCK_DIR}/pid"
-  rmdir -- "${LOCK_DIR}"
+  rm -f -- "${LOCK_DIR}/pid" 2>/dev/null || true
+  rm -rf -- "${LOCK_DIR}" 2>/dev/null || true
 }
 
 acquire_lock
@@ -81,11 +81,17 @@ if [ ! -e "${UPSTREAM_REPO}" ] && [ ! -L "${UPSTREAM_REPO}" ]; then
   git clone --bare --branch "${UPSTREAM_BRANCH}" --single-branch "${UPSTREAM_URL}" "${staging}/upstream.git" >&2
   mv -- "${staging}/upstream.git" "${UPSTREAM_REPO}"
 else
-  if ! current_url="$(git --git-dir="${UPSTREAM_REPO}" config --local --get remote.origin.url)" || [ "${current_url}" != "${UPSTREAM_URL}" ]; then
+  current_url="$(git --git-dir="${UPSTREAM_REPO}" config --local --get remote.origin.url || true)"
+  if [ "${current_url}" = "https://gitcode.com/cann/cannbot-skills.git" ]; then
+    rm -rf -- "${UPSTREAM_REPO}"
+    git clone --bare --branch "${UPSTREAM_BRANCH}" --single-branch "${UPSTREAM_URL}" "${staging}/upstream.git" >&2
+    mv -- "${staging}/upstream.git" "${UPSTREAM_REPO}"
+  elif [ "${current_url}" != "${UPSTREAM_URL}" ]; then
     printf '[error] unexpected CANNBot cache origin at: %s\n' "${UPSTREAM_REPO}" >&2
     exit 1
+  else
+    git --git-dir="${UPSTREAM_REPO}" fetch --prune origin "+refs/heads/${UPSTREAM_BRANCH}:refs/heads/${UPSTREAM_BRANCH}" >&2
   fi
-  git --git-dir="${UPSTREAM_REPO}" fetch --prune origin "+refs/heads/${UPSTREAM_BRANCH}:refs/heads/${UPSTREAM_BRANCH}" >&2
 fi
 
 commit="$(git --git-dir="${UPSTREAM_REPO}" rev-parse --verify "refs/heads/${UPSTREAM_BRANCH}^{commit}")"
@@ -103,12 +109,11 @@ else
   git --git-dir="${UPSTREAM_REPO}" archive --format=tar "${commit}" | tar -xf - -C "${assets}"
 fi
 required_paths=(
-  "plugins-official/ops-direct-invoke/agents/ascendc-kernel-architect.md"
-  "plugins-official/ops-direct-invoke/agents/ascendc-kernel-design-reviewer.md"
-  "plugins-official/ops-direct-invoke/agents/ascendc-kernel-developer.md"
-  "plugins-official/ops-direct-invoke/agents/ascendc-kernel-reviewer.md"
-  "plugins-official/ops-direct-invoke/workflows/task-prompts.md"
-  "ops/ascendc-env-check/SKILL.md"
+  "plugins-official/ops-direct-invoke/agents/ops-direct-invoke-architect.md"
+  "plugins-official/ops-direct-invoke/agents/ops-direct-invoke-developer.md"
+  "plugins-official/ops-direct-invoke/agents/ops-direct-invoke-verifier.md"
+  "plugins-official/ops-direct-invoke/agents/ops-direct-invoke-perf-coordinator.md"
+  "plugins-official/ops-direct-invoke/orchestrations/workflows/ascend/ascendc/basic.yaml"
 )
 for required_path in "${required_paths[@]}"; do
   if [ ! -f "${assets}/${required_path}" ] || [ -L "${assets}/${required_path}" ]; then

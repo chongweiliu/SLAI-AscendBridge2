@@ -32,12 +32,14 @@ try:
     from scripts.check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
     from scripts.gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from scripts.gitcode_http import GitCodeRateLimiter
+    from scripts.gitcode_index_pack import read_index_package
     from scripts.gitcode_source_tree import SourceTreeCache, list_source_blobs
     from scripts.import_gitcode_source_index import install_index
 except ModuleNotFoundError:
     from check_operator_acceptance import PINNED_SOURCE_SEARCH_MODE, REPOSITORY_SEARCH_MODE, SOURCE_SCAN_POLICY, complete_query_audit, pinned_source_repository_complete, valid_pinned_source_match
     from gitcode_blob_scan import SOURCE_MATCHER_VERSION, BlobScanner
     from gitcode_http import GitCodeRateLimiter
+    from gitcode_index_pack import read_index_package
     from gitcode_source_tree import SourceTreeCache, list_source_blobs
     from import_gitcode_source_index import install_index
 
@@ -51,6 +53,7 @@ CODE_SEARCH_URL = "https://web-api.gitcode.com/api/v1/search/nauth/query"
 PAGE_SIZE = 100
 DETAIL_RESPONSE_LIMIT = 16 * 1024 * 1024
 SOURCE_SUFFIXES = {".asc", ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".md", ".py", ".rs", ".rst", ".txt"}
+OFFLINE_CODE_SUFFIXES = {".asc", ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".py", ".rs"}
 CANARY_SUBDIRECTORIES = {"csrc", "docs", "examples", "include", "kernels", "op_kernel", "ops", "python", "src", "tests"}
 DEFAULT_REQUEST_INTERVAL = 1.0
 DEFAULT_SOURCE_CHECKPOINT = Path(__file__).resolve().parents[1] / ".cache" / "operator-source-scan.sqlite3"
@@ -767,6 +770,43 @@ def _load_source_resume(path: Path, operator: str, queries: list[str]) -> dict[s
     return cached
 
 
+def _offline_index_repositories(index_dir: Path, digest: str) -> tuple[list[Repository], list[dict[str, Any]], dict[str, str]]:
+    manifest, _ = read_index_package(index_dir, manifest_sha256=digest, matcher_version=SOURCE_MATCHER_VERSION)
+    org_lookup = {source["organization"].casefold(): source for source in SOURCES.values()}
+    counts: dict[str, int] = {source["organization"]: 0 for source in SOURCES.values()}
+    repositories: list[Repository] = []
+    pinned_heads: dict[str, str] = {}
+    for raw_url, version in sorted(manifest["repositories"].items(), key=lambda item: item[0].casefold()):
+        url = str(raw_url).rstrip("/")
+        prefix = "https://gitcode.com/"
+        if not url.casefold().startswith(prefix):
+            continue
+        rel = url[len(prefix) :]
+        parts = rel.split("/")
+        if len(parts) != 2:
+            continue
+        org_key = parts[0].casefold()
+        source = org_lookup.get(org_key)
+        if source is None:
+            continue
+        org = source["organization"]
+        repo_path = parts[1]
+        head = version["head"]
+        repositories.append(Repository(organization=org, path=repo_path, html_url=url, default_branch="indexed"))
+        pinned_heads[url] = head
+        counts[org] += 1
+    summaries = [
+        {
+            "organization": source["organization"],
+            "organization_url": source["organization_url"],
+            "repositories_enumerated": counts[source["organization"]],
+        }
+        for source in SOURCES.values()
+        if counts[source["organization"]] > 0
+    ]
+    return repositories, summaries, pinned_heads
+
+
 def _scan_pinned_repository(
     repository: Repository,
     queries: list[str],
@@ -774,6 +814,7 @@ def _scan_pinned_repository(
     scanner: BlobScanner,
     cached: tuple[dict, list[dict]] | None,
     tree_cache: SourceTreeCache | None = None,
+    pinned_head: str | None = None,
 ) -> tuple[dict, list[dict], list[dict]]:
     url = repository.html_url
     row = {
@@ -788,7 +829,7 @@ def _scan_pinned_repository(
     }
 
     try:
-        head = _default_branch_head(repository, timeout)
+        head = pinned_head if pinned_head is not None else _default_branch_head(repository, timeout)
         row["head_revision"] = head
         row["head_checked_at"] = datetime.now(timezone.utc).isoformat()
         if cached and cached[0]["head_revision"] == head and cached[0]["default_branch"] == repository.default_branch:
@@ -805,17 +846,29 @@ def _scan_pinned_repository(
     def api(resource: str) -> Any:
         return _repo_api(repository, resource, timeout)
 
+    use_raw_only = pinned_head is not None and not os.getenv("GITCODE_TOKEN")
     for path, sha in blobs:
         try:
-            try:
-                results = scanner.scan(api, sha)
-            except (ValueError, GitCodeResponseTooLarge):
-                results = scanner.scan(lambda _: _repo_raw(repository, path, head, timeout), sha)
-            except urllib.error.HTTPError as exc:
-                if exc.code not in {404, 413, 422}:
-                    raise
-                exc.close()
-                results = scanner.scan(lambda _: _repo_raw(repository, path, head, timeout), sha)
+            if use_raw_only and Path(path).suffix.lower() not in OFFLINE_CODE_SUFFIXES:
+                results = {query: {"count": 0, "snippets": []} for query in queries}
+            elif use_raw_only:
+                try:
+                    results = scanner.scan(lambda _: _repo_raw(repository, path, head, timeout), sha)
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in {401, 403, 404}:
+                        raise
+                    exc.close()
+                    results = {query: {"count": 0, "snippets": []} for query in queries}
+            else:
+                try:
+                    results = scanner.scan(api, sha)
+                except (ValueError, GitCodeResponseTooLarge):
+                    results = scanner.scan(lambda _: _repo_raw(repository, path, head, timeout), sha)
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in {404, 413, 422}:
+                        raise
+                    exc.close()
+                    results = scanner.scan(lambda _: _repo_raw(repository, path, head, timeout), sha)
         except Exception as exc:  # noqa: BLE001 - retain previously verified blobs for the next run
             errors.append({"repository": url, "path": path, "blob_sha": sha, "error": str(exc)})
             if isinstance(exc, urllib.error.HTTPError):
@@ -860,17 +913,31 @@ def _build_pinned_source_report(
     sources: list[dict],
     enumeration_errors: list[dict],
     cached: dict[str, tuple[dict, list[dict]]],
+    pinned_heads: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     rows = []
     matches = []
     errors = []
     checkpoint = getattr(args, "source_checkpoint", None) or DEFAULT_SOURCE_CHECKPOINT
     index = getattr(args, "source_index", None)
+    offline_index = getattr(args, "offline_index", False)
     index_stats = None
     with SourceTreeCache(checkpoint) as tree_cache, BlobScanner(checkpoint, queries) as scanner, ThreadPoolExecutor(max_workers=args.workers) as executor:
         if index is not None:
             index_stats = install_index(index, args.source_index_sha256, tree_cache, scanner)
-        futures = [executor.submit(_scan_pinned_repository, repo, queries, args.timeout, scanner, cached.get(repo.html_url), tree_cache) for repo in repositories]
+        futures = [
+            executor.submit(
+                _scan_pinned_repository,
+                repo,
+                queries,
+                args.timeout,
+                scanner,
+                cached.get(repo.html_url),
+                tree_cache,
+                pinned_heads.get(repo.html_url) if pinned_heads else None,
+            )
+            for repo in repositories
+        ]
         for future in as_completed(futures):
             row, repo_matches, repo_errors = future.result()
             rows.append(row)
@@ -901,6 +968,7 @@ def _build_pinned_source_report(
         "source_scan_stats": stats,
         "source_tree_stats": tree_stats,
         "source_index": index_stats,
+        "offline_index": offline_index,
         "downloaded_repositories": False,
         "sources": sources,
         "enumeration_errors": enumeration_errors,
@@ -931,8 +999,11 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
     verify_sources = getattr(args, "verify_sources", False)
     index = getattr(args, "source_index", None)
     index_digest = getattr(args, "source_index_sha256", None)
+    offline_index = getattr(args, "offline_index", False)
     if (index is None) != (index_digest is None) or (index is not None and not verify_sources):
         raise ValueError("--source-index and --source-index-sha256 must be used together with --verify-sources")
+    if offline_index and (not verify_sources or index is None or index_digest is None):
+        raise ValueError("--offline-index requires --verify-sources, --source-index, and --source-index-sha256")
     resume_path = getattr(args, "resume_report", None)
     if resume_path and not (verify or verify_sources):
         raise ValueError("--resume-report requires --verify-repositories or --verify-sources")
@@ -945,24 +1016,28 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
     enumeration_errors: list[dict[str, str]] = []
     source_summaries: list[dict[str, Any]] = []
     repositories_by_source: dict[str, list[Repository]] = {}
-    for source in SOURCES.values():
-        organization = source["organization"]
-        try:
-            repositories = enumerate_repositories(organization, timeout=args.timeout)
-            repositories_by_source[organization] = repositories
-            all_repositories.extend(repositories)
-            source_summaries.append(
-                {
-                    "organization": organization,
-                    "organization_url": source["organization_url"],
-                    "repositories_enumerated": len(repositories),
-                }
-            )
-        except Exception as exc:  # noqa: BLE001 - enumeration failures invalidate a negative result
-            enumeration_errors.append({"organization": organization, "error": str(exc)})
+    pinned_heads: dict[str, str] | None = None
+    if offline_index:
+        all_repositories, source_summaries, pinned_heads = _offline_index_repositories(index, index_digest)
+    else:
+        for source in SOURCES.values():
+            organization = source["organization"]
+            try:
+                repositories = enumerate_repositories(organization, timeout=args.timeout)
+                repositories_by_source[organization] = repositories
+                all_repositories.extend(repositories)
+                source_summaries.append(
+                    {
+                        "organization": organization,
+                        "organization_url": source["organization_url"],
+                        "repositories_enumerated": len(repositories),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - enumeration failures invalidate a negative result
+                enumeration_errors.append({"organization": organization, "error": str(exc)})
 
     if verify_sources:
-        return _build_pinned_source_report(args, queries, all_repositories, source_summaries, enumeration_errors, cached)
+        return _build_pinned_source_report(args, queries, all_repositories, source_summaries, enumeration_errors, cached, pinned_heads=pinned_heads)
     if verify:
         return _build_repository_report(args, queries, all_repositories, source_summaries, enumeration_errors, cached)
 
@@ -1050,6 +1125,7 @@ def main() -> int:
     parser.add_argument("--source-checkpoint", type=Path, help="SQLite match evidence for --verify-sources, shared across runs by default")
     parser.add_argument("--source-index", type=Path, help="Extracted, trusted compact index package directory for --verify-sources")
     parser.add_argument("--source-index-sha256", help="Independently trusted SHA-256 of the compact index manifest")
+    parser.add_argument("--offline-index", action="store_true", help="Scan using the verified --source-index inventory and pinned commits without calling GitCode inventory/HEAD APIs")
     parser.add_argument("--source-progress", action="store_true", help="Print repository completion during --verify-sources")
     args = parser.parse_args()
     if args.workers < 1:

@@ -22,7 +22,7 @@ memory: project
 
 **CANNBot 外部资产（强制默认）**：收到 team-lead 派发后先复现并完成原生、社区方案判定。每个算子任务通过 §1.1 的生成前检查后，同步一次 CANNBot 上游 `master`。同步命令返回 Git 忽略的 `.cache/cannbot/snapshots/<commit>/` 绝对路径，后续任务同步时会保留已发布的快照。本项目不内置 CANNBot，也不注册全局插件。
 
-**身份隔离（强制）**：CANNBot 是 SLAI-AscendBridge2 的受调度工具，不是项目主体。禁止执行上游 `init.sh`，禁止将 CANNBot 写入 `~/.claude/settings.json`，禁止加载缓存根目录的 `AGENTS.md` / `CLAUDE.md`，禁止启用其 SessionStart hook。只允许显式读取本任务所需的 `plugins-official/ops-direct-invoke/agents/*.md`、`workflows/task-prompts.md` 和 `ops/<skill>/SKILL.md`。无 `team-lead` 消息不得自行同步或启动 CANNBot。
+**身份隔离（强制）**：CANNBot 是 SLAI-AscendBridge2 的受调度工具，不是项目主体。禁止执行上游 `init.sh`，禁止将 CANNBot 写入 `~/.claude/settings.json`，禁止加载缓存根目录的 `AGENTS.md` / `CLAUDE.md`，禁止启用其 SessionStart hook。只允许显式读取本任务所需的 `plugins-official/ops-direct-invoke/agents/*.md`、`orchestrations/workflows/ascend/ascendc/*.yaml` 和对应 Skills。无 `team-lead` 消息不得自行同步或启动 CANNBot。
 
 ---
 
@@ -91,7 +91,7 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 2. **第二段：GitCode CANN 社区 + Ascend 社区现成算子**
    - 固定入口：[CANN](https://gitcode.com/cann) 与 [Ascend](https://gitcode.com/Ascend)
    - 从项目根运行 `python scripts/search_operator_communities.py --operator <op> --query <aten名> --query <API名> --query <CUDA或Triton名> --query <语义同义词> --output <adaptation_path>/operators/<op>/community_search.json`。先用 namespace 搜索快速找候选。逐项确认候选来源、版本、签名、语义和 NPU 执行，再采用兼容的现成实现
-   - 未确认兼容实现时，以相同别名加 `--verify-sources --source-progress` 对两个组织的公开仓库做固定 HEAD 源码扫描。每轮重新读取仓库清单和 HEAD，跨模型只复用已核对的 Git 对象证据。已有相同模式的逐仓报告时，用 `--resume-report <上轮报告>` 输出到新报告，复用 HEAD 一致且证据完整的记录。配额冷却后用原检查点续跑。`GITCODE_TOKEN` 仅通过进程环境注入。检索使用服务端 API，禁止 clone/fetch 仓库或建立源码缓存
+   - 未确认兼容实现时，以相同别名加 `--verify-sources --source-progress` 对两个组织的公开仓库做固定 HEAD 源码扫描。联网模式每轮重新读取仓库清单和 HEAD，跨模型只复用已核对的 Git 对象证据；无 `GITCODE_TOKEN`、遇 429 限流或离线环境，可传入官方发布的紧凑索引包 `--source-index <dir> --source-index-sha256 <sha256> --offline-index` 免鉴权完成全仓扫描。已有相同模式的逐仓报告时，用 `--resume-report <上轮报告>` 输出到新报告，复用 HEAD 一致且证据完整的记录。配额冷却后用原检查点续跑。`GITCODE_TOKEN` 仅通过进程环境注入。检索使用服务端 API 或可信索引包，禁止 clone/fetch 仓库或建立源码缓存
    - 把查询词、仓库 commit、代码链接和逐项采用或淘汰理由写入 TRIAGE.md / operator_gap_report.md。分页、版本核对、覆盖或接口未完成时，保留缺口和检索工件，上报 `search_incomplete` 等待续查
 
 3. **第三段：cannbot 生成新算子**
@@ -137,21 +137,21 @@ boundary=模型和算子产物在 adaptation_path 下，模型缓存位于 adapt
 
 生成前检查通过并记录固定快照后，在 `adaptation_path/operators/<op>/` 下依次启动 4 个 Claude Code 内置 `general-purpose` subagent。每条角色 prompt 传入同一快照绝对路径和 commit，要求核对版本文件并只读取对应角色定义、模板和所需 Skills。角色在算子目录下构建和产出，将快照视为只读。角色各自重新同步、读取最新版本指针或使用全局注册的 `ops-direct-invoke:*` agent 名称都会失去任务级版本一致性。每个算子独立走完整 4 步。
 
-1. **Architect**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-architect.md`）
+1. **Architect**（`subagent_type="general-purpose"`，显式读取 `plugins-official/ops-direct-invoke/agents/ops-direct-invoke-architect.md`）
    - 输入：算子数学定义、数据类型、形状约束、参考 CUDA 实现
    - 产出：`operators/<op>/docs/DESIGN.md` + `PLAN.md`
-   - 必须先读 `$CANNBOT_ROOT/plugins-official/ops-direct-invoke/workflows/task-prompts.md` 对应 Step 的 prompt 模板，禁止自行编造 prompt
+   - 先读 `$CANNBOT_ROOT/plugins-official/ops-direct-invoke/orchestrations/workflows/ascend/ascendc/basic.yaml` 对齐编排要求
 
-2. **Design Reviewer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-design-reviewer.md`）
+2. **Design Reviewer / Verifier（设计审查）**（`subagent_type="general-purpose"`，显式读取 `plugins-official/ops-direct-invoke/agents/ops-direct-invoke-verifier.md`）
    - 独立审查 Architect 设计，产出 `WALKTHROUGH.md` 质疑清单
    - Architect 回应质疑后进入下一步
 
-3. **Developer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-developer.md`）
+3. **Developer**（`subagent_type="general-purpose"`，显式读取 `plugins-official/ops-direct-invoke/agents/ops-direct-invoke-developer.md`）
    - 实现 `op_kernel/*.asc` + `op_host/*` + `op_extension/*`
    - 编译产出 `build/lib<op>_ops.so`
    - 跑 `scripts/test_torch.py` 单测，修复循环
 
-4. **Reviewer**（`subagent_type="general-purpose"`，显式读取 `agents/ascendc-kernel-reviewer.md`）
+4. **Verifier / Reviewer（构建与精度复核）**（`subagent_type="general-purpose"`，显式读取 `plugins-official/ops-direct-invoke/agents/ops-direct-invoke-verifier.md`）
    - 独立构建验证 + 100 分制评分 + 精度验证
    - 使用真实 pretrained 权重完成至少 50 个样本的 op-vs-golden fuzz，覆盖实际 dtype、实际与边界 shape、非连续输入、当前 stream 和至少 50 次连续调用
    - 记录样本数、dtype/shape 列表、MERE/MARE/max_abs_error 等实测值，不接受单一 `precision_verified=true` 作为证据

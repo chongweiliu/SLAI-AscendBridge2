@@ -142,8 +142,6 @@ SLAI-AscendBridge2/
 ├── .claude/
 │   ├── agent-memory/                  # 智能体阶段记忆与规则沉淀
 │   ├── agents/                        # 智能体定义，包含 cannbot-adapter、vllm-ascend-deployer
-│   ├── workflows/
-│   │   └── ascend-cannbot-pipeline.js # CANNBot 四角色协同编排
 │   └── skills/
 │       ├── vllm-ascend-auto-deploy/   # vLLM-Ascend 自动部署技能、知识库、脚本和模板
 │       ├── vllm-ascend-troubleshooting/ # 启动、运行、通信和 PD 故障排查

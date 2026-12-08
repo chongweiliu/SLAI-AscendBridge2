@@ -78,6 +78,47 @@ class PublishedIndexImportTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM source_index_receipts").fetchone(), (0,))
                 self.assertEqual(db.execute("SELECT count(*) FROM source_tree_roots").fetchone(), (0,))
 
+    def test_offline_index_scans_without_gitcode_api_calls(self):
+        from scripts.check_operator_acceptance import validate_community_report
+
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "package"
+            digest = write_index_package(
+                directory,
+                matcher_version=SOURCE_MATCHER_VERSION,
+                repositories={
+                    "https://gitcode.com/Ascend/sample": (HEAD, TREE),
+                    "https://gitcode.com/cann/ops": (HEAD, TREE),
+                },
+                blobs=[BlobRecord(BLOB, *build_published_filter(BODY))],
+                trees=[TreeRecord(TREE, TREE_BODY)],
+            )
+            args = Namespace(
+                operator="custom_offline_op",
+                query=["custom_offline_op"],
+                timeout=5,
+                workers=1,
+                verify_repositories=False,
+                verify_sources=True,
+                resume_report=None,
+                source_checkpoint=Path(temporary) / "checkpoint.sqlite3",
+                source_index=directory,
+                source_index_sha256=digest,
+                offline_index=True,
+                source_progress=False,
+            )
+            with (
+                patch.object(search, "enumerate_repositories", side_effect=AssertionError("offline index must not enumerate via network")),
+                patch.object(search, "_default_branch_head", side_effect=AssertionError("offline index must not query remote HEAD")),
+                patch.object(search, "_repo_response", side_effect=AssertionError("offline index must use packaged trees")),
+                patch.object(search, "_repo_api", side_effect=AssertionError("offline index must use packaged blob filters")),
+            ):
+                report = search.build_report(args)
+            self.assertTrue(report["complete"])
+            self.assertTrue(report["offline_index"])
+            self.assertEqual(report["repositories_scanned"], 2)
+            self.assertEqual(validate_community_report(report, require_scoped=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

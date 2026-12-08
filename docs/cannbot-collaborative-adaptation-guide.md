@@ -101,9 +101,7 @@ adapter 继续 / npu-optimizer 集成测速 → benchmark → optimization → b
 |------|------|
 | `.claude/agents/cannbot-adapter.md` | cannbot-adapter agent 定义（三段式+4角色+集成+工具链坑+获取参考源码+边界）|
 | `.claude/agents/team-lead.md` §0.10 | team-lead 协调流程（adapter 报缺口→派 cannbot-adapter→回报）|
-| `.claude/workflows/ascend-cannbot-pipeline.js` | cannbot 协同 workflow 脚本（9 阶段，参考）|
 | `.claude/agent-memory/team-lead/cannbot_adaptation_methodology.md` | 核心方法论+所有教训 |
-| `.claude/agent-memory/team-lead/ascend_cannbot_pipeline_workflow.md` | workflow 经验+踩坑 |
 | `.claude/agent-memory/team-lead/cannbot_mix_mode_pitfall.md` | MIX 模式陷阱 |
 | `.claude/agent-memory/team-lead/cannbot_dav2201_viable.md` | dav-2201 硬件支持 |
 

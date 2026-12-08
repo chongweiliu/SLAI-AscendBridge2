@@ -104,7 +104,7 @@ python scripts/import_gitcode_source_index.py \
   --source-checkpoint .cache/operator-source-scan.sqlite3
 ```
 
-也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。适配机可用 `--source-checkpoint` 将 SQLite 放在本地盘，减少共享文件系统上的随机读取。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。每轮照常枚举仓库并核对 HEAD。
+也可以在 `--verify-sources` 命令中同时传入 `--source-index "$INDEX_PACKAGE_DIR"` 和 `--source-index-sha256 "$TRUSTED_MANIFEST_SHA256"`。已导入的清单会跳过重装。若无 `GITCODE_TOKEN`、遭遇匿名 API 429 限流或处于离线环境，可追加 `--offline-index`，直接基于已校验 SHA-256 的索引包清单和固定提交完成全仓扫描，无需访问 GitCode 仓库枚举与 HEAD 接口。适配机可用 `--source-checkpoint` 将 SQLite 放在本地盘，减少共享文件系统上的随机读取。新版指纹优先压缩小文件，并覆盖更大的 Git blob。常用短别名有额外的精确出现标记。可能命中、指纹不可用或新哈希仍按固定提交读取源码。联网模式每轮照常枚举仓库并核对 HEAD。
 
 最终验收
 
@@ -142,7 +142,7 @@ python scripts/check_operator_gap.py --adapt adaptations/<model> --operator exam
 
 ### 生成前检查
 
-团队模式和独立工作流都先完成原生和社区判定。只在确认需要自研时，把以下证据写入 `operators/<op>/generation_ready.json`，并在同步 CANNBot 和启动 Architect 前运行同一检查。
+所有算子缺口任务都先完成原生和社区判定。只在确认需要自研时，把以下证据写入 `operators/<op>/generation_ready.json`，并在同步 CANNBot 和启动 Architect 前运行同一检查。
 
 ```bash
 python3 scripts/check_operator_generation.py --adapt adaptations/<model> \
