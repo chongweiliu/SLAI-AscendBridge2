@@ -22,9 +22,11 @@ import os
 import re
 import sqlite3
 import sys
-from collections import Counter
-from dataclasses import dataclass, field
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from multiprocessing import Pool
 from pathlib import Path
@@ -1899,6 +1901,11 @@ _ATEN_OP_ALIASES = {
     "layer_norm": "layernorm",
 }
 _LIGHTWEIGHT_OPS = {
+    "as_strided",
+    "chunk",
+    "split",
+    "split_with_sizes",
+    "t",
     "view",
     "reshape",
     "transpose",
@@ -1914,7 +1921,7 @@ _LIGHTWEIGHT_OPS = {
     "contiguous",
     "clone",
     "detach",
-    "copy_",
+    "copy",
     "empty",
     "zeros",
     "ones",
@@ -1925,6 +1932,14 @@ _LIGHTWEIGHT_OPS = {
     "alias",
     "lift",
 }
+_CORRELATION_TYPES = {
+    "correlation": "correlation_id",
+    "correlationid": "correlation_id",
+    "externalid": "external_id",
+}
+_CPU_FALLBACK_MESSAGE = re.compile(
+    r"(?<!not )(?<!never )\bfall(?:s|ing)?[ _-]*back to (?:run on )?(?:the )?cpu\b"
+)
 
 
 def _normalize_aten_op(name: str) -> str:
@@ -1933,18 +1948,19 @@ def _normalize_aten_op(name: str) -> str:
     return _ATEN_OP_ALIASES.get(raw, raw)
 
 
-def _event_correlation_ids(event: dict) -> set[str]:
-    """Extract profiler correlation identifiers without relying on one CANN version."""
-    identifiers: set[str] = set()
+def _event_correlation_ids(event: dict) -> set[tuple[str, str]]:
+    """Preserve the identifier type because profiler ID series can overlap."""
+    identifiers = set()
     containers = [event]
     args = event.get("args")
     if isinstance(args, dict):
         containers.append(args)
     for container in containers:
         for key, value in container.items():
-            normalized_key = str(key).lower().replace("_", " ").replace("-", " ")
-            if ("correlation" in normalized_key or normalized_key in {"external id", "sequence number"}) and value is not None and str(value).strip():
-                identifiers.add(str(value).strip())
+            normalized_key = re.sub(r"[\s_-]+", "", str(key).lower())
+            id_type = _CORRELATION_TYPES.get(normalized_key)
+            if id_type and type(value) in (int, str) and str(value).strip() not in {"", "0", "-1"}:
+                identifiers.add((id_type, str(value).strip()))
     return identifiers
 
 
@@ -1957,36 +1973,131 @@ def _event_text(event: dict) -> str:
 def _is_npu_activity(event: dict) -> bool:
     name = str(event.get("name", "")).lower()
     category = str(event.get("cat", "")).lower()
+    args = event.get("args")
+    task_type = args.get("Task Type") if isinstance(args, dict) else None
     text = _event_text(event)
     return (
-        name.startswith(("aclnn", "npu::"))
+        (event.get("ph") == "X" and task_type in ("AI_CORE", "AI_VECTOR_CORE", "AI_CPU"))
+        or category == "npuop"
         or "npu_kernel" in category
         or "ascend hardware" in category
-        or ("kernel" in category and any(marker in text for marker in ("npu", "ascend", "aicore", "aivector")))
+        or ("kernel" in category and (name.startswith(("aclnn", "npu::")) or any(marker in text for marker in ("npu", "ascend", "aicore", "aivector"))))
     )
 
 
 def _transfer_direction(event: dict) -> str | None:
+    if event.get("ph") in ("s", "t", "f", "M"):
+        return None
     text = _event_text(event).replace(" ", "_")
-    if any(marker in text for marker in ("npu_to_cpu", "device_to_host", "d2h", "tocpu")):
+    if any(marker in text for marker in ("npu_to_cpu", "device_to_host", "devicetohost", "d2h", "tocpu")):
         return "d2h"
-    if any(marker in text for marker in ("cpu_to_npu", "host_to_device", "h2d", "tonpu")):
+    if any(marker in text for marker in ("cpu_to_npu", "host_to_device", "hosttodevice", "h2d", "tonpu")):
         return "h2d"
     return None
 
 
-def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: bool = False) -> dict:
+def _is_memcpy(event: dict) -> bool:
+    return "memcpy" in f"{event.get('name', '')} {event.get('cat', '')}".lower()
+
+
+def _trace_position(event: dict) -> tuple[str, str, Decimal] | None:
+    pid, tid, timestamp = (event.get(field) for field in ("pid", "tid", "ts"))
+    if pid is None or tid is None or timestamp is None:
+        return None
+    try:
+        timestamp = Decimal(str(timestamp))
+    except InvalidOperation:
+        return None
+    return (str(pid), str(tid), timestamp) if timestamp.is_finite() else None
+
+
+def _torch_to_npu_flows(events: list) -> tuple[set, set]:
+    """Join Ascend's flow markers to events at exact host and device positions."""
+    starts = defaultdict(set)
+    ends = defaultdict(set)
+    for event in events:
+        if not isinstance(event, dict) or event.get("cat") != "async_npu" or event.get("name") != "torch_to_npu":
+            continue
+        flow_id = event.get("id")
+        position = _trace_position(event)
+        if type(flow_id) not in (int, str) or position is None:
+            continue
+        if event.get("ph") == "s":
+            starts[str(flow_id)].add(position)
+        elif event.get("ph") == "f":
+            ends[str(flow_id)].add(position)
+
+    links = [(next(iter(starts[key])), next(iter(ends[key]))) for key in starts.keys() & ends.keys() if len(starts[key]) == len(ends[key]) == 1]
+    destinations = {end for _, end in links}
+    if not destinations:
+        return set(), set()
+
+    destinations_by_type = defaultdict(set)
+    for event in events:
+        if not isinstance(event, dict) or event.get("ph") != "X" or str(event.get("cat", "")).lower() == "cpu_op":
+            continue
+        position = _trace_position(event)
+        if position not in destinations:
+            continue
+        direction = _transfer_direction(event)
+        if direction:
+            destinations_by_type[position].add(direction)
+        elif _is_memcpy(event):
+            destinations_by_type[position].add("copy")
+        elif _is_npu_activity(event):
+            destinations_by_type[position].add("compute")
+
+    compute = {start for start, end in links if destinations_by_type.get(end) == {"compute"}}
+    device_to_host = {start for start, end in links if destinations_by_type.get(end) == {"d2h"}}
+    return compute, device_to_host
+
+
+def _index_flow_timestamps(positions: set) -> dict[tuple[str, str], list[Decimal]]:
+    timeline = defaultdict(list)
+    for pid, tid, timestamp in sorted(positions):
+        timeline[pid, tid].append(timestamp)
+    return timeline
+
+
+def _has_flow_in_event(event: dict, timeline: dict[tuple[str, str], list[Decimal]]) -> bool:
+    # CANN can anchor torch_to_npu at a nested aclnn call. Match within the
+    # owning CPU operator on the same thread, rather than across neighboring calls.
+    position = _trace_position(event) if timeline else None
+    if position is None:
+        return False
+    pid, tid, start = position
+    timestamps = timeline.get((pid, tid), [])
+    first = bisect_left(timestamps, start)
+    if first == len(timestamps):
+        return False
+    if timestamps[first] == start:
+        return True
+    try:
+        duration = Decimal(str(event.get("dur", 0)))
+    except InvalidOperation:
+        return False
+    return duration.is_finite() and 0 <= timestamps[first] - start < duration
+
+
+def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: bool = False, *, device: str | None = None) -> dict:
     """Conservatively identify confirmed and suspected NPU-to-CPU fallbacks.
 
     An ``aten::`` CPU event is normally the PyTorch dispatch entry and is not by
-    itself evidence of CPU execution. A fallback is confirmed only by an
-    explicit fallback marker or a correlated host/device transfer without
-    correlated NPU activity. Unresolved compute events are reported separately
-    as suspected fallbacks and must be confirmed with profiler/runtime logs.
+    itself evidence of CPU execution. Confirmed fallback requires an explicit
+    CPU fallback marker. A transfer or an unresolved compute event identifies a
+    candidate for reproduction. Pass the run device for raw profiler traces
+    whose filenames do not encode it.
     """
     if not quiet:
         print(f"[analyze] 加载 Trace 文件: {trace_path}")
     data = json.loads(trace_path.read_text(encoding="utf-8"))
+    parsed = BenchmarkFilename.parse(trace_path.name)
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    for fields in (data, metadata):
+        if not device and isinstance(fields, dict) and isinstance(fields.get("device"), str):
+            device = fields["device"]
+    trace_device = (device or (parsed.device if parsed else "")).lower()
+    is_npu_trace = trace_device.startswith("npu")
     events = data.get("traceEvents", data) if isinstance(data, dict) else data
     if not isinstance(events, list):
         return {
@@ -2003,6 +2114,7 @@ def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: b
             "fallback_ops": [],
             "suspected_fallback_ops": [],
             "fallback_evidence": {},
+            "suspected_fallback_evidence": {},
             "compute_on_npu": [],
             "dispatch_on_cpu": [],
             "lightweight_on_cpu": [],
@@ -2011,84 +2123,79 @@ def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: b
             "fallback_applicable": False,
             "has_data_transfer": False,
             "note": "trace format not recognized",
+            "device": trace_device or None,
         }
     if not quiet:
         print(f"[analyze] 共 {len(events)} 个事件")
 
     copy_events = {"d2h": [], "h2d": []}
+    cpu_ops_counter: Counter = Counter()
+    npu_ops_counter: Counter = Counter()
+    cpu_events: list[tuple[str, dict]] = []
+    npu_correlation_ids: set[tuple[str, str]] = set()
+    host_processes_by_id: dict[tuple[str, str], set[str]] = defaultdict(set)
     for event in events:
         if not isinstance(event, dict):
             continue
         direction = _transfer_direction(event)
         if direction:
             copy_events[direction].append(event)
-
-    cpu_ops_counter: Counter = Counter()
-    npu_ops_counter: Counter = Counter()
-    cpu_events: list[tuple[str, dict]] = []
-    npu_correlation_ids: set[str] = set()
-    for event in events:
-        if not isinstance(event, dict):
-            continue
         name = str(event.get("name", ""))
         cat = str(event.get("cat", "")).lower()
-        if cat == "cpu_op" and name.startswith("aten::"):
-            op_name = _normalize_aten_op(name)
+        if cat == "cpu_op" and "::" in name:
+            op_name = _normalize_aten_op(name) if name.startswith("aten::") else name
             if op_name:
                 cpu_ops_counter[op_name] += 1
                 cpu_events.append((op_name, event))
+                if event.get("pid") is not None:
+                    for identifier in _event_correlation_ids(event):
+                        host_processes_by_id[identifier].add(str(event["pid"]))
         if _is_npu_activity(event):
             npu_ops_counter[name] += 1
-            npu_correlation_ids.update(_event_correlation_ids(event))
+            if not direction and not _is_memcpy(event):
+                npu_correlation_ids.update(_event_correlation_ids(event))
 
     d2h_correlation_ids = {
         identifier for event in copy_events["d2h"] for identifier in _event_correlation_ids(event)
     }
+    compute_flows, d2h_flows = _torch_to_npu_flows(events) if is_npu_trace else (set(), set())
+    compute_timeline = _index_flow_timestamps(compute_flows)
+    d2h_timeline = _index_flow_timestamps(d2h_flows)
 
     fallback_counts: Counter = Counter()
-    suspected_counts: Counter = Counter()
     npu_backed_counts: Counter = Counter()
     dispatch_on_cpu: set[str] = set()
     lightweight_on_cpu: set[str] = set()
-    fallback_evidence: dict[str, set[str]] = {}
+    fallback_evidence: dict[str, set[str]] = defaultdict(set)
+    suspected_evidence: dict[str, set[str]] = defaultdict(set)
     compute_invocations = 0
     for op, event in cpu_events:
-        if op in _DISPATCH_OPS:
+        text = _event_text(event)
+        explicit_fallback = bool(_CPU_FALLBACK_MESSAGE.search(text))
+        if op in _DISPATCH_OPS and not explicit_fallback:
             dispatch_on_cpu.add(op)
             continue
-        if op in _LIGHTWEIGHT_OPS:
+        if op in _LIGHTWEIGHT_OPS and not explicit_fallback:
             lightweight_on_cpu.add(op)
             continue
         compute_invocations += 1
-        correlations = _event_correlation_ids(event)
-        text = _event_text(event)
-        if "fallback" in text or "unsupported on npu" in text or "not supported on npu" in text:
+        correlations = {identifier for identifier in _event_correlation_ids(event) if len(host_processes_by_id.get(identifier, ())) < 2}
+        if explicit_fallback:
             fallback_counts[op] += 1
-            fallback_evidence.setdefault(op, set()).add("explicit_fallback_marker")
-        elif correlations & npu_correlation_ids:
+            fallback_evidence[op].add("explicit_fallback_marker")
+        elif correlations & npu_correlation_ids or _has_flow_in_event(event, compute_timeline):
             npu_backed_counts[op] += 1
-        elif correlations & d2h_correlation_ids:
-            fallback_counts[op] += 1
-            fallback_evidence.setdefault(op, set()).add("correlated_host_device_transfer")
+        elif correlations & d2h_correlation_ids or _has_flow_in_event(event, d2h_timeline):
+            suspected_evidence[op].add("correlated_host_device_transfer")
         else:
-            suspected_counts[op] += 1
-
-    fallback_ops = sorted(fallback_counts)
-    suspected_fallback_ops = sorted(suspected_counts)
-    compute_on_npu = sorted(npu_backed_counts)
+            suspected_evidence[op].add("unmatched_compute_event")
 
     if verbose and not quiet and copy_events["d2h"]:
         print(f"\n[analyze] 发现 {len(copy_events['d2h'])} 个 D2H 事件 (可能指示 Fallback)")
 
-    # 仅 NPU trace 能判断「算子在该设备上不支持而退回到 CPU」；CUDA trace 格式不区分 GPU 算子，不分析
-    parsed = BenchmarkFilename.parse(trace_path.name)
-    is_npu_trace = parsed is not None and str(parsed.device).startswith("npu")
-    if not is_npu_trace:
-        fallback_ops = []
-        suspected_fallback_ops = []
-        fallback_counts.clear()
-        suspected_counts.clear()
-    has_fallback = len(fallback_ops) > 0
+    fallback_ops = sorted(fallback_counts) if is_npu_trace else []
+    suspected_fallback_ops = sorted(suspected_evidence.keys() - fallback_counts.keys()) if is_npu_trace else []
+    has_fallback = bool(fallback_ops)
     cpu_ops_total = sum(cpu_ops_counter.values())
     npu_ops_total = sum(npu_ops_counter.values())
     fallback_invocations = sum(fallback_counts.values()) if is_npu_trace else 0
@@ -2101,15 +2208,17 @@ def analyze_trace_for_fallback(trace_path: Path, verbose: bool = False, quiet: b
         "npu_op_types": len(npu_ops_counter),
         "d2h_count": len(copy_events["d2h"]),
         "h2d_count": len(copy_events["h2d"]),
-        "fallback_ops": sorted(fallback_ops),
+        "fallback_ops": fallback_ops,
         "suspected_fallback_ops": suspected_fallback_ops,
-        "fallback_evidence": {op: sorted(evidence) for op, evidence in fallback_evidence.items() if op in fallback_ops},
-        "compute_on_npu": compute_on_npu,
+        "fallback_evidence": {op: sorted(fallback_evidence[op]) for op in fallback_ops},
+        "suspected_fallback_evidence": {op: sorted(suspected_evidence[op]) for op in suspected_fallback_ops},
+        "compute_on_npu": sorted(npu_backed_counts) if is_npu_trace else [],
         "dispatch_on_cpu": sorted(dispatch_on_cpu),
         "lightweight_on_cpu": sorted(lightweight_on_cpu),
         "has_fallback": has_fallback,
         "fallback_confidence": "confirmed" if has_fallback else ("suspected" if suspected_fallback_ops else "none"),
         "fallback_applicable": is_npu_trace,
+        "device": trace_device or None,
         "has_data_transfer": len(copy_events["d2h"]) > 0 or len(copy_events["h2d"]) > 0,
         "npu_ops": npu_ops_total,
         "cpu_ops": cpu_ops_total,
@@ -2131,16 +2240,17 @@ def print_fallback_report(result: dict, verbose: bool = False) -> None:
     print(f"  - D2H 数据搬运: {result.get('d2h_count', 0)} 次")
     print(f"  - H2D 数据搬运: {result.get('h2d_count', 0)} 次")
     if result.get("has_fallback"):
-        print("\n⚠️  检测到有证据的 Fallback (显式标记或关联的数据搬运):")
+        print("\n⚠️  检测到有显式回退标记的 CPU Fallback:")
         for op in result.get("fallback_ops", []):
             evidence = ", ".join(result.get("fallback_evidence", {}).get(op, []))
             print(f"  - {op}" + (f" ({evidence})" if evidence else ""))
-    elif result.get("suspected_fallback_ops"):
+    if result.get("suspected_fallback_ops"):
         print("\n⚠️  存在未关联到 NPU activity 的计算算子，仅列为疑似 fallback:")
         for op in result.get("suspected_fallback_ops", []):
-            print(f"  - {op}")
+            evidence = ", ".join(result.get("suspected_fallback_evidence", {}).get(op, []))
+            print(f"  - {op}" + (f" ({evidence})" if evidence else ""))
         print("  需结合 runtime fallback 日志或带 correlation id 的 profiler 数据确认，不能据此直接开发自定义算子。")
-    else:
+    elif not result.get("has_fallback"):
         print("\n✅ 未检测到有证据的关键算子 Fallback")
     if result.get("compute_on_npu"):
         print(f"\n🚀 在 NPU 上执行的计算算子 ({len(result.get('compute_on_npu', []))} 个):")
@@ -2166,11 +2276,9 @@ def print_fallback_report(result: dict, verbose: bool = False) -> None:
     elif result.get("suspected_fallback_ops"):
         print("💡 建议: 重新采集带 correlation id 的 L1 trace，并结合 ASCEND_GLOBAL_LOG_LEVEL=1 确认疑似项")
     elif result.get("d2h_count", 0) > 0:
-        print("💡 提示:")
-        print("  - 检测到数据搬运，但关键计算在 NPU 上")
-        print("  - 这可能是正常的输入/输出处理")
+        print("检测到 D2H 数据搬运。请结合调用点判断是否为正常的输入输出处理。")
     else:
-        print("✅ 所有计算密集型算子都在 NPU 上执行，无明显性能问题")
+        print("未发现可确认的 CPU fallback")
     print("=" * 60)
 
 
@@ -2187,7 +2295,7 @@ def _enrich_trace_result(result: dict, trace_path: Path, adaptation_name: Option
     result["_file"] = str(trace_path)
     parsed = BenchmarkFilename.parse(trace_path.name)
     if parsed:
-        result["device"] = parsed.device
+        result.setdefault("device", parsed.device)
         result["precision"] = parsed.precision
         result["mode"] = parsed.mode
         result["dataset"] = parsed.dataset
@@ -2209,7 +2317,7 @@ def cmd_trace(args):
             print(f"{RED}✗{NC} File not found: {trace_path}")
             sys.exit(1)
         try:
-            result = analyze_trace_for_fallback(trace_path, verbose=args.verbose, quiet=args.json)
+            result = analyze_trace_for_fallback(trace_path, verbose=args.verbose, quiet=args.json, device=args.device)
             _enrich_trace_result(result, trace_path)
             results.append(result)
         except Exception as e:
@@ -2391,6 +2499,7 @@ def main():
     # trace 子命令
     trc_parser = subparsers.add_parser("trace", help="分析 trace 文件（含 NPU Fallback）")
     trc_parser.add_argument("trace", nargs="?", help="trace .json 文件路径")
+    trc_parser.add_argument("--device", help="单个 trace 文件的运行设备，例如 npu 或 npu:0")
     trc_parser.add_argument("--adaptation", help="指定适配目录名称")
     trc_parser.add_argument("--all", action="store_true", help="分析所有 trace 文件")
     trc_parser.add_argument("--top-ops", action="store_true", help="显示 top CPU ops")
@@ -2400,6 +2509,11 @@ def main():
     trc_parser.set_defaults(func=cmd_trace)
 
     args = parser.parse_args()
+    if args.func is cmd_trace and args.device:
+        if not args.trace:
+            trc_parser.error("--device requires a trace file")
+        if not re.fullmatch(r"(?:npu|cuda|cpu)(?::[0-9]+)?", args.device, flags=re.IGNORECASE):
+            trc_parser.error("--device must be npu, cuda, or cpu with an optional device index")
     args.func(args)
 
 

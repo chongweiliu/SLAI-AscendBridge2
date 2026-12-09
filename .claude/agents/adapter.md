@@ -450,7 +450,7 @@ print("[Success] Dry run completed.")
 |------|----------|
 | 硬编码 `.cuda()` | 改为 `.to(device)` 或 `model.to(device)`，device 从 demo 传入 |
 | flash_attn 强制 import | 用 `try/except` 包裹，失败时 fallback 到 `torch.nn.functional.scaled_dot_product_attention` |
-| LSTM / 某层 NPU 不兼容 | 尝试将该层 `.to("cpu")` 或使用 `torch.compile(..., backend="inductor")` 等 fallback |
+| LSTM / 某层 NPU 不兼容 | 先复现出错调用点。若用 CPU 兼容路径让模型继续运行，保留调用点和回退证据供优化阶段确认性能缺口。 |
 | `generate()` 参数不兼容 | **非 transformers 版本问题**。部分自定义模型（如 MoLM）override 了 `generate()`，签名与标准不同（如仅接受 input_ids, max_new_tokens, temperature），不接收 attention_mask、do_sample 等。解决：demo 调用时只传该模型 generate 支持的参数；或修改 modeling 中 generate 接受 `**kwargs` 并忽略不支持的参数 |
 | VLM / 多模态 from_config 失败 | **可能含版本因素**：1) 升级 transformers 到 4.36+（LLaVA 等 VLM 支持）2) 使用正确 Auto 类：`AutoModelForVision2Seq` 或 `LlavaForConditionalGeneration`，勿用 `AutoModelForCausalLM` 加载 LLaVA 系 3) 或使用 `from_pretrained` + 最小 dummy 输入 |
 | config 缺少 model_type | **非版本问题**。model_type 为 transformers 长期要求的必填字段；缺失多为模型仓库格式不完整（如 EasyLM、社区模型）。修复：从同系列模型复制 config.json，补全 `model_type` 等字段 |
@@ -460,10 +460,33 @@ print("[Success] Dry run completed.")
 1. **首次失败**：阅读 output.txt 完整错误栈，定位根因（缺依赖、硬编码、算子不兼容等）
 2. **尝试修复**：按上表选择方案，修改 pyproject.toml 或 models 下代码
 3. **重新运行**：`uv run python demo.py --dry-run > output.txt 2>&1`
-4. **仍失败**：换另一种方案，重复 2–3
+4. **仍失败**：换另一种方案，重复 2–3。确认是 NPU 算子硬缺口时转入 §2.6.4。
 5. **多次失败后**：在 failure_reason 中写明已尝试的方案与最终错误，再报告 `skipped`
 
 **参考**：详细失败原因与修复建议见 `doc/skipped_failure_investigation.md`。
+
+#### 2.6.4 发现并上报硬缺口
+
+在 adaptation 自己的 Ascend 环境执行真实 NPU `--smoke-test` 或模型前向。遇到算子失败，沿 traceback 找到模型调用点，用实际 dtype、shape、layout 和参数做最小复现。先排除缺依赖、ABI 版本不匹配、权重加载、错误选卡和 OOM。如果只有 CUDA 扩展导入失败，先定位模型实际调用的函数并复现目标 NPU 路径。尚未定位或无法复现时保留为诊断候选。
+
+确认硬缺口后，把最小复现和日志保存到当前 adaptation，按 `docs/operator-acceptance-contract.md` 写 `operators/<operator>/operator_gap.json`。使用 `stage=adaptation` 和 `kind=unsupported`，记录模型、算子、调用点、复现命令、NPU、真实输入和运行环境。`operator` 使用与目录一致的名称，原始限定名或签名写入调用点证据。日志等证据文件路径相对 adaptation。先从项目根验证工件。
+
+```bash
+uv run python scripts/check_operator_gap.py --adapt <adaptation_path> --operator <operator>
+```
+
+通过后发给 team-lead，保留本任务 owner 并等待该算子的复验通知。
+
+```text
+result=blocked_by_operator_gap
+model_id={model_id}
+adaptation_path={adaptation_path}
+operator={operator}
+gap_artifact=operators/{operator}/operator_gap.json
+caller={MY_NAME}
+```
+
+收到 `action=verify_operator_patch` 后，在同一 Ascend 环境重跑最小复现和原失败的模型调用。对照参考输出并记录走到新 NPU 路径的证据。意外回退或没有命中修复点时回报 `operator_patch_failed`，附日志。根据验收契约完成 `acceptance.json` 并运行 `uv run python scripts/check_operator_acceptance.py --adapt <adaptation_path> --stage adaptation --model-id <model_id> --operator <operator>`。通过后回报 `operator_gap_fixed`（带原算子定位字段及验收工件），再走正常适配完成流程。
 
 ### 2.7 自定义模型库适配规则（Custom Repo Models）
 
